@@ -46,6 +46,7 @@ pub struct Needs {
     toolchain: Option<String>,
     memory_bytes: u64,
     video_memory_bytes: u64,
+    gpu: Option<String>,
 }
 
 impl From<Needs> for Requirements {
@@ -56,6 +57,7 @@ impl From<Needs> for Requirements {
             toolchain: needs.toolchain,
             memory_bytes: needs.memory_bytes,
             video_memory_bytes: needs.video_memory_bytes,
+            gpu: needs.gpu,
         }
     }
 }

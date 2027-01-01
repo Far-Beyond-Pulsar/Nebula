@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 
 use nebula_proto::wire::{
-    AgentInfo, AgentStatus, CheckAnswer, Heartbeat, JobResult, Lease, Location, Orders,
+    AgentInfo, AgentStatus, CheckAnswer, Gpu, Heartbeat, JobResult, Lease, Location, Orders,
     RefusedPlugin, Requirements, Running, Verdict,
 };
 use nebula_proto::{
@@ -157,8 +157,8 @@ struct Slot {
 }
 
 impl Slot {
-    /// A lane this machine could give `lane` work that needs `video` bytes.
-    fn lane(&self, agent: &Agent, lane: LaneKind, video: u64) -> Option<u32> {
+    /// A lane this machine could give `lane` work with these needs.
+    fn lane(&self, agent: &Agent, lane: LaneKind, needs: &Requirements) -> Option<u32> {
         match lane {
             LaneKind::Cpu => self.cpu.last().copied(),
             LaneKind::Gpu => self.gpu.iter().copied().find(|&i| {
@@ -166,10 +166,16 @@ impl Slot {
                     .info
                     .gpus
                     .get(i as usize)
-                    .is_some_and(|g| g.video_memory_bytes >= video)
+                    .is_some_and(|g| card_fits(g, needs))
             }),
         }
     }
+}
+
+/// Whether the job can run on this card.
+fn card_fits(card: &Gpu, needs: &Requirements) -> bool {
+    card.video_memory_bytes >= needs.video_memory_bytes
+        && needs.gpu.as_ref().is_none_or(|name| *name == card.name)
 }
 
 /// Whether the machine has what the job needs, whatever it is doing now.
@@ -177,16 +183,13 @@ fn meets(info: &AgentInfo, lane: LaneKind, needs: &Requirements) -> bool {
     has(info, needs)
         && match lane {
             LaneKind::Cpu => info.cpu_lanes > 0,
-            LaneKind::Gpu => info
-                .gpus
-                .iter()
-                .any(|g| g.video_memory_bytes >= needs.video_memory_bytes),
+            LaneKind::Gpu => info.gpus.iter().any(|g| card_fits(g, needs)),
         }
 }
 
 /// Whether the machine meets the requirements, on any lane.
 fn has(info: &AgentInfo, needs: &Requirements) -> bool {
-    let video = needs.video_memory_bytes;
+    let wants_card = needs.video_memory_bytes > 0 || needs.gpu.is_some();
     needs.os.as_ref().is_none_or(|os| *os == info.os)
         && needs.arch.as_ref().is_none_or(|a| *a == info.arch)
         && needs
@@ -194,7 +197,7 @@ fn has(info: &AgentInfo, needs: &Requirements) -> bool {
             .as_ref()
             .is_none_or(|t| info.toolchains.contains(t))
         && info.memory_bytes >= needs.memory_bytes
-        && (video == 0 || info.gpus.iter().any(|g| g.video_memory_bytes >= video))
+        && (!wants_card || info.gpus.iter().any(|g| card_fits(g, needs)))
 }
 
 /// Whether this machine's builder host can load `plugin`.
@@ -271,6 +274,7 @@ struct Class {
     toolchain: Option<String>,
     memory: u64,
     video: u64,
+    gpu: Option<String>,
 }
 
 /// A piece of work to answer [`Scheduler::check`] about.
@@ -1000,6 +1004,7 @@ impl Scheduler {
                 toolchain: needs.toolchain.clone(),
                 memory: needs.memory_bytes,
                 video: needs.video_memory_bytes,
+                gpu: needs.gpu.clone(),
             };
             if any_refused {
                 let why = refusals
@@ -1037,7 +1042,7 @@ impl Scheduler {
                 if slot.memory < needs.memory_bytes {
                     return None;
                 }
-                slot.lane(agent, spec.lane, needs.video_memory_bytes)
+                slot.lane(agent, spec.lane, needs)
             };
             // The machine that holds most of what the job reads.
             let mut held: BTreeMap<usize, u32> = BTreeMap::new();
@@ -1566,7 +1571,7 @@ impl Scheduler {
             fn(&mut Requirements, &Requirements),
             fn(&Requirements) -> String,
         );
-        let steps: [Step; 5] = [
+        let steps: [Step; 6] = [
             (
                 |s, n| s.os.clone_from(&n.os),
                 |n| format!("os {}", n.os.as_deref().unwrap_or("any")),
@@ -1591,6 +1596,10 @@ impl Scheduler {
                         n.video_memory_bytes >> 20
                     )
                 },
+            ),
+            (
+                |s, n| s.gpu.clone_from(&n.gpu),
+                |n| format!("a GPU named {}", n.gpu.as_deref().unwrap_or("any")),
             ),
         ];
         for (add, name) in steps {

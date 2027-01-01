@@ -5,6 +5,7 @@ use nebula_core::{
     context::BakeContext, error::NebulaError, progress::ProgressReporter, scene::SceneGeometry,
     traits::BakePass,
 };
+use std::ops::Range;
 use wgpu::util::DeviceExt;
 
 /// Potentially Visible Set baker: which cells of a grid over the scene may see
@@ -29,6 +30,101 @@ use wgpu::util::DeviceExt;
 ///    all the pairs around it are, 49 times the segments of one pair.
 pub struct PvsBaker;
 
+/// The grid a scene is baked on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PvsGrid {
+    pub world_min: [f32; 3],
+    pub world_max: [f32; 3],
+    pub dims: [u32; 3],
+}
+
+impl PvsGrid {
+    pub fn cell_count(&self) -> u32 {
+        self.dims.iter().product()
+    }
+
+    /// The cells cut into at most `batches` runs of about equal work, in order
+    /// and covering all of them. A cell looks at the cells from itself on, so
+    /// the early ones cost more.
+    pub fn batches(&self, batches: u32) -> Vec<Range<u32>> {
+        let cells = self.cell_count();
+        let pairs = u64::from(cells) * (u64::from(cells) + 1) / 2;
+        let batches = u64::from(batches.clamp(1, cells.max(1)));
+        let mut out = Vec::new();
+        let (mut first, mut done) = (0u32, 0u64);
+        for cell in 0..cells {
+            done += u64::from(cells - cell);
+            if done * batches >= pairs * (out.len() as u64 + 1) {
+                out.push(first..cell + 1);
+                first = cell + 1;
+            }
+        }
+        out
+    }
+}
+
+impl PvsBaker {
+    /// The grid `config` lays over `scene`.
+    pub fn grid(scene: &SceneGeometry, config: &PvsConfig) -> PvsGrid {
+        let (world_min, world_max, dims) = compute_grid(scene, config);
+        PvsGrid {
+            world_min,
+            world_max,
+            dims,
+        }
+    }
+
+    /// The part of the set the cells `rows` find: for each of them, a row with
+    /// the bits of the targets from itself on. The rows of all cells, in order,
+    /// are what [`Self::finish`] takes. A segment's random points depend on its
+    /// pair of cells only, so the rows are the same however they are batched.
+    pub fn rows(
+        scene: &SceneGeometry,
+        config: &PvsConfig,
+        ctx: &BakeContext,
+        grid: &PvsGrid,
+        rows: Range<u32>,
+        reporter: &dyn ProgressReporter,
+    ) -> Result<Vec<u64>, NebulaError> {
+        reporter.step("pvs", 1, "sorting occluders into cells");
+        let occluders = Occluders::new(scene, grid.world_min, config.cell_size, grid.dims);
+
+        reporter.step(
+            "pvs",
+            2,
+            &format!("running PVS on cells {rows:?} of {}", grid.cell_count()),
+        );
+        run_pvs_gpu(config, ctx, grid.dims, grid.cell_count(), rows, &occluders)
+    }
+
+    /// The set made of the [`Self::rows`] of all of `grid`'s cells: mirrored
+    /// and, if `config` says so, dilated. It needs no GPU.
+    pub fn finish(grid: &PvsGrid, config: &PvsConfig, half: Vec<u64>) -> PvsOutput {
+        let cell_count = grid.cell_count();
+        let mut bits = half;
+        // The GPU looked at each pair once.
+        for (word, mirrored) in transposed(&bits, cell_count).iter().enumerate() {
+            bits[word] |= mirrored;
+        }
+        if config.conservative {
+            // Over the sources, then (the set turned round) over the targets.
+            for _ in 0..2 {
+                bits = transposed(&dilated(&bits, grid.dims), cell_count);
+            }
+        }
+        PvsOutput {
+            world_min: grid.world_min,
+            world_max: grid.world_max,
+            grid_dims: grid.dims,
+            cell_size: config.cell_size,
+            cell_count,
+            words_per_cell: cell_count.div_ceil(64),
+            bits,
+            config_json: serde_json::to_string(config).unwrap_or_default(),
+        }
+    }
+}
+
 #[async_trait(?Send)]
 impl BakePass for PvsBaker {
     type Input = PvsConfig;
@@ -48,41 +144,13 @@ impl BakePass for PvsBaker {
         reporter.begin("pvs", 4);
 
         reporter.step("pvs", 0, "computing scene AABB and grid");
-        let (world_min, world_max, grid_dims) = compute_grid(scene, config);
-        let cell_count = grid_dims[0] * grid_dims[1] * grid_dims[2];
-        let words_per_cell = cell_count.div_ceil(64);
-
-        reporter.step("pvs", 1, "sorting occluders into cells");
-        let occluders = Occluders::new(scene, world_min, config.cell_size, grid_dims);
-
-        reporter.step("pvs", 2, &format!("running PVS on {} cells", cell_count));
-        let half = run_pvs_gpu(config, ctx, grid_dims, cell_count, &occluders)?;
+        let grid = Self::grid(scene, config);
+        let half = Self::rows(scene, config, ctx, &grid, 0..grid.cell_count(), reporter)?;
 
         reporter.step("pvs", 3, "post-processing");
-        let mut bits = half;
-        // The GPU looked at each pair once.
-        for (word, mirrored) in transposed(&bits, cell_count).iter().enumerate() {
-            bits[word] |= mirrored;
-        }
-        if config.conservative {
-            // Over the sources, then (the set turned round) over the targets.
-            for _ in 0..2 {
-                bits = transposed(&dilated(&bits, grid_dims), cell_count);
-            }
-        }
-
+        let out = Self::finish(&grid, config, half);
         reporter.finish("pvs", true, "done");
-        let config_json = serde_json::to_string(config).unwrap_or_default();
-        Ok(PvsOutput {
-            world_min,
-            world_max,
-            grid_dims,
-            cell_size: config.cell_size,
-            cell_count,
-            words_per_cell,
-            bits,
-            config_json,
-        })
+        Ok(out)
     }
 }
 
@@ -215,13 +283,14 @@ const SEGMENTS_PER_SUBMISSION: u32 = 1 << 23;
 /// The most result rows held on the GPU at a time, in bytes.
 const ROWS_BYTES: u64 = 64 << 20;
 
-/// The set's rows with the bits of the targets from the source on: each pair
-/// looked at once.
+/// The rows `sources` of the set, with the bits of the targets from each source
+/// on: each pair looked at once.
 fn run_pvs_gpu(
     config: &PvsConfig,
     ctx: &BakeContext,
     grid_dims: [u32; 3],
     cell_count: u32,
+    sources: Range<u32>,
     occluders: &Occluders,
 ) -> Result<Vec<u64>, NebulaError> {
     let device = &ctx.device;
@@ -234,6 +303,7 @@ fn run_pvs_gpu(
     let rows = u32::try_from(batch_bytes / row_bytes)
         .unwrap_or(u32::MAX)
         .clamp(1, cell_count);
+    let rows = rows.min(sources.end - sources.start).max(1);
 
     // A storage binding is never empty.
     let storage = |label, bytes: &[u8]| {
@@ -317,9 +387,10 @@ fn run_pvs_gpu(
 
     let workgroups = (SEGMENTS_PER_SUBMISSION / config.ray_budget.max(1) / WORKGROUP)
         .clamp(1, limits.max_compute_workgroups_per_dimension);
-    let mut out = Vec::with_capacity(cell_count as usize * (words_per_row / 2) as usize);
-    for first_row in (0..cell_count).step_by(rows as usize) {
-        let row_count = rows.min(cell_count - first_row);
+    let count = (sources.end - sources.start) as usize;
+    let mut out = Vec::with_capacity(count * (words_per_row / 2) as usize);
+    for first_row in sources.clone().step_by(rows as usize) {
+        let row_count = rows.min(sources.end - first_row);
         let pairs = row_count * cell_count;
         for first_pair in (0..pairs).step_by((workgroups * WORKGROUP) as usize) {
             ctx.queue.write_buffer(

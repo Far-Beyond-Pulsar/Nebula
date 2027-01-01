@@ -335,6 +335,15 @@ fn a_check_names_what_is_missing() {
         ..any()
     };
     assert!(missing(need("bake.light", 3, video)).contains("video memory"));
+    let card = |name: &str| Requirements {
+        gpu: Some(name.into()),
+        ..any()
+    };
+    assert!(matches!(
+        verdict(need("bake.light", 3, card("card"))),
+        Verdict::Slowly(_)
+    ));
+    assert!(missing(need("bake.light", 3, card("other"))).contains("a GPU named other"));
 }
 
 #[test]

@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Changes whenever a message does. Both ends must match.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 /// The longest a leader holds a heartbeat or event request before answering.
 pub const HOLD_MS: u64 = 500;
 /// The most blob bytes one message carries.
@@ -57,6 +57,9 @@ pub struct Requirements {
     pub toolchain: Option<String>,
     pub memory_bytes: u64,
     pub video_memory_bytes: u64,
+    /// The name of the graphics card a GPU job runs on ([`Gpu::name`]), for
+    /// jobs whose outputs must come from one kind of card.
+    pub gpu: Option<String>,
 }
 
 /// A build as a client sends it.

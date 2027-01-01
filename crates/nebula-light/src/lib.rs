@@ -18,6 +18,6 @@ pub mod baker;
 pub mod config;
 pub mod output;
 
-pub use baker::LightmapBaker;
+pub use baker::{LightmapBaker, LightmapRows};
 pub use config::LightmapConfig;
 pub use output::{AtlasRegion, LightmapOutput, CHUNK_TAG};
