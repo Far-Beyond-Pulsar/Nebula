@@ -13,5 +13,5 @@ pub fn encode(value: &impl Serialize) -> Vec<u8> {
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> std::io::Result<T> {
     bincode::serde::decode_from_slice(bytes, bincode::config::standard())
         .map(|(value, _)| value)
-        .map_err(std::io::Error::other)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
