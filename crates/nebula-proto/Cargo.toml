@@ -1,0 +1,16 @@
+[package]
+name        = "nebula-proto"
+version     = "0.1.0"
+edition     = "2021"
+description = "What a Nebula build is made of: jobs, the graph they form, lanes and the events a build reports. No heavy dependencies."
+license     = "MIT OR Apache-2.0"
+authors     = ["Far Beyond Pulsar"]
+repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
+
+[dependencies]
+serde     = { workspace = true }
+thiserror = { workspace = true }
+uuid      = { workspace = true }
+
+[lints]
+workspace = true

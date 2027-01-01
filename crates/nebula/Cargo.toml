@@ -28,3 +28,6 @@ probe       = ["dep:nebula-probe"]
 audio       = ["dep:nebula-audio"]
 visibility  = ["dep:nebula-visibility"]
 nav         = ["dep:nebula-nav"]
+
+[lints]
+workspace = true

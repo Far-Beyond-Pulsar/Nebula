@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/nebula",
+    "crates/nebula-proto",
     "crates/nebula-core",
     "crates/nebula-gpu",
     "crates/nebula-serialize",
@@ -20,8 +21,18 @@ license    = "MIT OR Apache-2.0"
 authors    = ["Far Beyond Pulsar"]
 repository = "https://github.com/Far-Beyond-Pulsar/Nebula"
 
+# The crates take `[lints] workspace = true`, so that in Pulsar-Native they
+# follow its lints; here they follow these.
+[workspace.lints.clippy]
+field_reassign_with_default = "allow"
+large_enum_variant = "allow"
+needless_range_loop = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 # ── Internal workspace crates ─────────────────────────────────────────────────
 [workspace.dependencies]
+nebula-proto      = { path = "crates/nebula-proto" }
 nebula-core       = { path = "crates/nebula-core" }
 nebula-gpu        = { path = "crates/nebula-gpu" }
 nebula-serialize  = { path = "crates/nebula-serialize" }
@@ -33,7 +44,7 @@ nebula-visibility = { path = "crates/nebula-visibility" }
 nebula-nav        = { path = "crates/nebula-nav" }
 
 # ── GPU (same fork as Helio for device/queue interop) ─────────────────────────
-wgpu = { git = "https://github.com/Far-Beyond-Pulsar/wgpu", rev = "fce5b80e8017304449124b12637ec324417e40c8", default-features = false, features = ["wgsl", "dx12", "metal", "vulkan"] }
+wgpu = { version = "31", default-features = true, features = ["vulkan", "metal", "dx12", "gles", "webgpu", "wgsl"] }
 
 # ── Math + data ───────────────────────────────────────────────────────────────
 glam      = { version = "0.33", features = ["bytemuck", "serde"] }
@@ -48,11 +59,11 @@ zstd       = "0.13"
 
 # ── Async + threading ─────────────────────────────────────────────────────────
 async-trait = "0.1"
-pollster    = "0.3"
+pollster    = "1.0"
 rayon       = "1"
 
 # ── Utilities ─────────────────────────────────────────────────────────────────
-thiserror = "1"
+thiserror = "2.0"
 log       = "0.4"
 bitflags  = "2"
 uuid      = { version = "1", features = ["v4", "serde"] }

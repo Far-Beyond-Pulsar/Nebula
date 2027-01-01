@@ -14,6 +14,12 @@ struct Params {
     num_indices:       u32,
     max_ray_dist:      f32,
     frame_seed:        u32,
+    // 1: the texel's own direct light is baked too; 0: indirect only (a
+    // renderer that lights direct at runtime).
+    direct:            u32,
+    _pad0:             u32,
+    _pad1:             u32,
+    _pad2:             u32,
 }
 
 struct Vertex {
@@ -99,6 +105,28 @@ fn ray_triangle(
 
 // ── Scene ray march ───────────────────────────────────────────────────────────
 
+// The closest hit along a ray: `t` (max_t when none) and the hit triangle's
+// geometric normal, facing the ray's origin.
+struct Hit { t: f32, normal: vec3<f32> }
+
+fn scene_hit_normal(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> Hit {
+    var hit = Hit(max_t, vec3<f32>(0.0, 1.0, 0.0));
+    for (var mi = 0u; mi < params.num_meshes; mi++) {
+        let mesh = meshes[mi];
+        for (var ii = mesh.index_offset; ii < mesh.index_offset + mesh.index_count; ii += 3u) {
+            let p0 = (mesh.transform * vec4<f32>(vertices[indices[ii]].pos, 1.0)).xyz;
+            let p1 = (mesh.transform * vec4<f32>(vertices[indices[ii + 1u]].pos, 1.0)).xyz;
+            let p2 = (mesh.transform * vec4<f32>(vertices[indices[ii + 2u]].pos, 1.0)).xyz;
+            let t  = ray_triangle(ro, rd, p0, p1, p2);
+            if t > 0.0 && t < hit.t {
+                let n = normalize(cross(p1 - p0, p2 - p0));
+                hit = Hit(t, select(n, -n, dot(n, rd) > 0.0));
+            }
+        }
+    }
+    return hit;
+}
+
 fn scene_hit(ro: vec3<f32>, rd: vec3<f32>, max_t: f32) -> f32 {
     var closest = max_t;
     for (var mi = 0u; mi < params.num_meshes; mi++) {
@@ -166,6 +194,8 @@ fn texel_world_pos(lm_uv: vec2<f32>) -> TexelInfo {
             let uv0 = vertices[i0].lm_uv;
             let uv1 = vertices[i1].lm_uv;
             let uv2 = vertices[i2].lm_uv;
+            // A mesh without lightmap UVs (negative): no texel of its own.
+            if uv0.x < 0.0 { continue; }
             // Barycentric coords in UV space
             let d1  = uv1 - uv0; let d2 = uv2 - uv0; let dp = lm_uv - uv0;
             let inv = 1.0 / (d1.x * d2.y - d1.y * d2.x);
@@ -210,28 +240,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var accum = vec3<f32>(0.0);
     let spp   = params.samples_per_texel;
 
+    // The texel's irradiance: its own direct light (when baked) plus what
+    // the scene's surfaces reflect onto it. Directions are uniform over the
+    // hemisphere (pdf 1/2pi); a hit surface is a Lambertian of albedo
+    // BOUNCE_ALBEDO (no material lookup) lit by its own direct light, so each
+    // bounce scales the path by 2pi * cos * albedo/pi = 2 * albedo * cos.
+    let BOUNCE_ALBEDO = 0.5;
     for (var s = 0u; s < spp; s++) {
-        // Direct illumination
-        var radiance = eval_direct(texel.pos, texel.normal);
+        var irradiance = vec3<f32>(0.0);
+        if params.direct != 0u {
+            irradiance = eval_direct(texel.pos, texel.normal);
+        }
 
-        // Indirect bounces
         var pos    = texel.pos;
         var normal = texel.normal;
         var throughput = vec3<f32>(1.0);
 
         for (var b = 0u; b < params.bounce_count; b++) {
             let dir = rand_hemisphere(normal);
-            let t   = scene_hit(pos + normal * 0.001, dir, params.max_ray_dist);
-            if t >= params.max_ray_dist { break; }
+            let hit = scene_hit_normal(pos + normal * 0.001, dir, params.max_ray_dist);
+            if hit.t >= params.max_ray_dist { break; }
 
-            // Move to bounce point (no material lookup → assume 50% grey diffuse)
-            pos    = pos + dir * t;
-            normal = dir; // approximate; a real baker would interpolate vertex normals
-            throughput *= 0.5 * 3.14159; // Lambertian BRDF × pi
-            radiance += throughput * eval_direct(pos, normal);
+            throughput *= 2.0 * BOUNCE_ALBEDO * max(dot(normal, dir), 0.0);
+            pos    = pos + dir * hit.t;
+            normal = hit.normal;
+            irradiance += throughput * eval_direct(pos, normal);
         }
 
-        accum += radiance;
+        accum += irradiance;
     }
 
     if spp > 0u { accum /= f32(spp); }

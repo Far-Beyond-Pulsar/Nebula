@@ -24,6 +24,7 @@ Each baker crate is **independently useable**. You pull in only what you need. T
 
 | Crate | Purpose |
 |---|---|
+| `nebula-proto` | What a build is made of: jobs, the graph they form, lanes and the events a build reports |
 | `nebula-core` | Core traits (`BakePass`, `BakeInput`, `BakeOutput`), the GPU `BakeContext`, scene types, progress reporting, serializer traits |
 | `nebula-gpu` | Thin wgpu helpers: typed buffers, textures, compute pipeline templates, GPU→CPU readback |
 | `nebula-serialize` | Two serialization backends: a compact binary `.nebula` chunked format (with optional zstd compression) and a JSON metadata format |
