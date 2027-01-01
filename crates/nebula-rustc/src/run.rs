@@ -21,7 +21,7 @@ use nebula_proto::BlobId;
 
 use crate::args::render;
 use crate::gather::{linker, plain};
-use crate::manifest::{decode, encode, Answer, Manifest, OutputFile};
+use crate::manifest::{decode, encode, Answer, InputFile, Manifest, OutputFile};
 use crate::temp::TempDir;
 use crate::toolchain::{resolve, Toolchain};
 
@@ -89,6 +89,17 @@ fn drive(rest: &[u8]) -> Option<(u8, usize)> {
         }
         _ => None,
     }
+}
+
+/// Whether this machine has `path` itself, with every file that was sent from
+/// under it unchanged.
+fn same_here(path: &str, files: &[InputFile]) -> bool {
+    let path = Path::new(path);
+    path.exists()
+        && files
+            .iter()
+            .filter(|file| Path::new(&file.path).starts_with(path))
+            .all(|file| std::fs::read(&file.path).is_ok_and(|b| BlobId::of(&b) == file.blob))
 }
 
 /// Say what was being done with which file: "the system cannot find the path"
@@ -251,9 +262,14 @@ fn compile(
     for (name, value) in &manifest.env {
         match value {
             Some(value) => {
-                // A value that names something sent here is moved with it.
-                let path = under(&root, value).ok();
-                match path.filter(|p| Path::new(value).is_absolute() && p.exists()) {
+                // A value that names something sent here is moved with it,
+                // unless this machine has the same at the same place: then the
+                // path a crate keeps (`env!("CARGO_MANIFEST_DIR")`) is the one
+                // a compile on the caller's machine would have kept.
+                let path = under(&root, value)
+                    .ok()
+                    .filter(|p| Path::new(value).is_absolute() && p.exists());
+                match path.filter(|_| !same_here(value, &manifest.files)) {
                     Some(path) => command.env(name, path),
                     None => command.env(name, value),
                 }
@@ -339,6 +355,23 @@ mod tests {
         let kept = under(root, r"\\?\C:\t\deps\liba.rmeta").unwrap();
         assert_eq!(kept, Path::new(r"D:\w\root\C\t\deps\liba.rmeta"));
         assert_eq!(under(root, r"C:\a").unwrap(), Path::new(r"D:\w\root\C\a"));
+    }
+
+    #[test]
+    fn a_folder_is_the_same_only_with_the_same_files() {
+        let dir = TempDir::new(&std::env::temp_dir()).unwrap();
+        let file = dir.path().join("a.wgsl");
+        std::fs::write(&file, b"one").unwrap();
+        let sent = [InputFile {
+            path: file.to_str().unwrap().into(),
+            blob: BlobId::of(b"one"),
+            size: 3,
+        }];
+        let folder = dir.path().to_str().unwrap();
+        assert!(same_here(folder, &sent));
+        std::fs::write(&file, b"two").unwrap();
+        assert!(!same_here(folder, &sent));
+        assert!(!same_here("/no/such/folder", &sent));
     }
 
     #[test]
