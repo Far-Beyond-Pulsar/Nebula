@@ -386,7 +386,54 @@ fn pass_on(answer: &Answer) -> i32 {
     answer.code
 }
 
-/// The line of a failed compile's messages that best says what failed.
+/// Whether the call is a build script's own: it writes into the script's
+/// folder, where cargo never puts a crate.
+fn is_probe(call: &Call, out_dir: Option<std::ffi::OsString>) -> bool {
+    let Some(out_dir) = out_dir else {
+        return false;
+    };
+    let mut args = call.args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.to_str() {
+            Some("--out-dir" | "-o") => args.next().map(PathBuf::from),
+            Some(a) => a.strip_prefix("--out-dir=").map(PathBuf::from),
+            None => None,
+        };
+        if value.is_some_and(|dir| dir.starts_with(&out_dir)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the compiler's messages in JSON say of its errors, as it would print
+/// them.
+fn rendered_errors(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let Ok(said) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let message = said["message"].as_str().unwrap_or_default();
+        if said["level"] != "error" || message.starts_with("aborting due to") {
+            continue;
+        }
+        out.push_str(said["rendered"].as_str().unwrap_or(message));
+    }
+    // Without the colours cargo may have asked for.
+    let mut plain = String::new();
+    let mut chars = out.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.find(char::is_ascii_alphabetic);
+        } else {
+            plain.push(c);
+        }
+    }
+    plain.trim().chars().take(1500).collect()
+}
+
+/// What of a failed compile's messages best says what failed.
 fn first_error(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
     // A linker's own errors say what is wrong; rustc's line only that it ran.
@@ -399,6 +446,10 @@ fn first_error(stderr: &[u8]) -> String {
         .collect();
     if !linker.is_empty() {
         return linker.join(" | ").chars().take(2000).collect();
+    }
+    let rendered = rendered_errors(&text);
+    if !rendered.is_empty() {
+        return rendered;
     }
     let line = text
         .lines()
@@ -437,6 +488,15 @@ pub fn run(config: &Config, call: &Call) -> i32 {
         .nth(1)
         .map_or_else(|| "?".into(), |a| a.to_string_lossy().into_owned());
     let started = report::now_ms();
+    // A build script trying what the compiler can do. It is meant to fail on
+    // some machines, and its answer is about this one: it runs here, once.
+    if is_probe(call, std::env::var_os("OUT_DIR")) {
+        log::line(log, &format!("{name}: a build script's probe, run here"));
+        let code = run_and_wait(config, call);
+        let why = "a build script's test of the compiler; failing is an answer";
+        report::local(config, &name, started, "probe", why, code);
+        return code;
+    }
     let why = match send(config, call) {
         Ok(done) => match write_outputs(&done.manifest, &done.answer) {
             Ok(()) => {
@@ -454,14 +514,17 @@ pub fn run(config: &Config, call: &Call) -> i32 {
     if why.code == "compile-error" {
         if let Some(said) = &why.said {
             log::line(log, &format!("{name}: failed on the cluster: {}", why.why));
-            report::failed(config, &name, started, why.code, &why.why);
+            report::failed(config, &name, started, why.code, &why.why, said.code);
             return pass_on(said);
         }
     }
     if config.require && not_delivered(why.code) {
         log::line(log, &format!("{name}: not compiled: {}", why.why));
-        report::failed(config, &name, started, why.code, &why.why);
-        let code = why.said.as_deref().map_or(1, pass_on);
+        let code = why.said.as_deref().map_or(1, |said| said.code);
+        report::failed(config, &name, started, why.code, &why.why, code);
+        if let Some(said) = &why.said {
+            pass_on(said);
+        }
         eprintln!(
             "error: nebula-rustc: the cluster did not compile {name}, and this build may not \
              compile it here (NEBULA_RUSTC_REQUIRE=1): {}",
@@ -476,13 +539,34 @@ pub fn run(config: &Config, call: &Call) -> i32 {
     }
     // Stay beside the compile, to say how long it took.
     let code = run_and_wait(config, call);
-    report::local(config, &name, started, why.code, &why.why);
+    report::local(config, &name, started, why.code, &why.why, code);
     code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_scripts_probe_and_its_error_are_told() {
+        let call = |args: &[&str]| Call {
+            rustc: "rustc".into(),
+            args: args.iter().map(Into::into).collect(),
+        };
+        let out = || Some("/t/build/x-1/out".into());
+        for args in [
+            ["--out-dir", "/t/build/x-1/out"],
+            ["--out-dir", "/t/build/x-1/out/probe"],
+            ["-o", "/t/build/x-1/out/p"],
+        ] {
+            assert!(is_probe(&call(&args), out()), "{args:?}");
+            assert!(!is_probe(&call(&args), None));
+        }
+        assert!(!is_probe(&call(&["--out-dir", "/t/deps"]), out()));
+
+        let said = "{\"level\":\"error\",\"message\":\"bad\",\"rendered\":\"\\u001b[1merror\\u001b[0m: bad\\n --> a.rs\\n\"}\n";
+        assert_eq!(first_error(said.as_bytes()), "error: bad\n --> a.rs");
+    }
 
     #[test]
     fn a_mistake_in_the_code_is_told_from_a_machines() {

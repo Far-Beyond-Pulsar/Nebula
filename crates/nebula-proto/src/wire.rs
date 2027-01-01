@@ -98,6 +98,8 @@ pub struct CompileNote {
     /// whole reason.
     pub code: String,
     pub why: String,
+    /// The exit code cargo got in the end.
+    pub exit: Option<i32>,
     /// Milliseconds since the Unix epoch on `host`.
     pub start_ms: u64,
     pub end_ms: u64,
