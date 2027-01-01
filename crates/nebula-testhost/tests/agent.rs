@@ -292,16 +292,17 @@ impl Test {
         .await
     }
 
-    /// Wait for a sync error that names `what`, the agent never having been
-    /// ready for `number`.
+    /// Wait until the agent holds set `number` with its one plugin refused,
+    /// for a reason that names `what`.
     async fn refused(&self, number: u64, what: &[&str]) {
         let script = self.script.clone();
-        until("a sync error", || {
+        until("a refused plugin", || {
             let script = script.lock().unwrap();
             let beat = script.last.as_ref()?;
-            assert_ne!(beat.ready_set, number);
-            let error = beat.sync_error.as_ref()?;
-            what.iter().all(|part| error.contains(part)).then_some(())
+            let refused = beat.refused.iter().find(|r| r.set == number)?;
+            assert_eq!(beat.sync_error, None);
+            let told = format!("{} {}: {}", refused.id, refused.version, refused.reason);
+            what.iter().all(|part| told.contains(part)).then_some(())
         })
         .await
     }
@@ -563,6 +564,37 @@ async fn plugins_must_be_signed_as_configured() {
     signer.sign(&mut signed);
     test.publish(5, signed, true);
     test.ready(5).await;
+    test.stop().await;
+}
+
+#[tokio::test]
+async fn a_refused_plugin_does_not_hold_back_the_others() {
+    let signer = Private::new(&Key::generate());
+    let mut test = Test::new().await;
+    let mut config = test.config();
+    config.public_key = Some(signer.public());
+    test.start(config).await;
+
+    let mut good = test.plugin(&["test.echo"]);
+    signer.sign(&mut good);
+    let mut bad = test.plugin(&["test.sleep"]);
+    bad.id = "bad".into();
+    bad.files[0].name = "bad.json".into();
+    test.script.lock().unwrap().set = SetInfo {
+        number: 1,
+        plugins: vec![bad, good],
+        settings: Settings::default(),
+    };
+    test.ready(1).await;
+    test.refused(1, &["bad.json is not signed"]).await;
+    let echo = test.give("test.echo", b"x", &[]);
+    assert_eq!(test.result(echo).await.outcome, Outcome::Succeeded);
+    // The host was not given the refused file.
+    let sleep = test.give("test.sleep", b"1", &[]);
+    let Outcome::Failed(why) = test.result(sleep).await.outcome else {
+        panic!("the refused builder must not run");
+    };
+    assert!(why.contains("offers no builder"), "{why}");
     test.stop().await;
 }
 

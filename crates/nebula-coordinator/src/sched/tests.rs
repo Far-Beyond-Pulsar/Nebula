@@ -1,6 +1,6 @@
 //! The scheduler alone, with agents that are only their reports.
 
-use nebula_proto::wire::{Gpu, PluginChange, Submission};
+use nebula_proto::wire::{Gpu, PluginChange, RefusedPlugin, Submission};
 use nebula_proto::{Graph, JobSpec, PluginFile};
 
 use super::*;
@@ -14,6 +14,7 @@ fn config() -> SchedConfig {
         grace_ms: 500,
         memory_floor: 1_000,
         blob_wait_ms: 5_000,
+        refused_wait_ms: 2_000,
     }
 }
 
@@ -36,6 +37,7 @@ fn agent(name: &str, cpu_lanes: u32) -> AgentInfo {
         toolchains: Vec::new(),
         host_version: None,
         ready_set: 0,
+        refused: Vec::new(),
         builtin: vec![builder()],
         running: Vec::new(),
         blobs: Vec::new(),
@@ -54,6 +56,7 @@ fn beat(name: &str, running: Vec<Running>) -> Heartbeat {
         dropped_blobs: Vec::new(),
         events: Vec::new(),
         held_sets: Vec::new(),
+        refused: Vec::new(),
     }
 }
 
@@ -263,7 +266,7 @@ fn a_check_names_what_is_missing() {
             name: "bake.so".into(),
             blob: input(9),
             size: 1,
-            signature: None,
+            signature: Some(Vec::new()),
         }],
     };
     state.apply(
@@ -485,4 +488,93 @@ fn a_failure_from_reading_a_dead_machine_is_not_believed() {
         assert!(sched.tick(now, &state).finish.is_empty());
     }
     assert_eq!(sched.runner(build, JobId(1)), None);
+}
+
+#[test]
+fn a_refused_plugin_stops_only_its_own_builders() {
+    let mut state = State::default();
+    let plugin = |id: &str, builder: &str| PluginEntry {
+        id: id.into(),
+        version: "1".into(),
+        host_version: "h".into(),
+        builders: vec![BuilderInfo {
+            builder: BuilderRef {
+                id: builder.into(),
+                version: 1,
+            },
+            plugin: id.into(),
+            lane: LaneKind::Cpu,
+        }],
+        files: Vec::new(),
+    };
+    for (id, builder) in [("good", "g"), ("bad", "k")] {
+        let put = PluginChange::Put(plugin(id, builder));
+        state.apply(TERM, Command::ChangePlugins(Box::new(put)));
+    }
+    let bare = |name: &str| {
+        let mut info = agent(name, 1);
+        info.builtin.clear();
+        info.ready_set = 2;
+        info.refused = vec![RefusedPlugin {
+            set: 2,
+            id: "bad".into(),
+            version: "1".into(),
+            reason: "not signed".into(),
+        }];
+        info
+    };
+    // `submit` makes jobs of builder "k".
+    let build = submit(&mut state, TERM, &[(&[], 1)]);
+    let mut sched = scheduler(&state, vec![bare("a"), bare("b")]);
+    let need = |id: &str| Need {
+        builder: Some(BuilderRef {
+            id: id.into(),
+            version: 1,
+        }),
+        lane: None,
+        requirements: Requirements::default(),
+    };
+    assert!(matches!(
+        sched.check(&state, &[need("g")]).verdict,
+        Verdict::Slowly(_)
+    ));
+    let Verdict::WillNot(why) = sched.check(&state, &[need("k")]).verdict else {
+        panic!("a refused builder will not run")
+    };
+    assert!(why[0].contains("plugin bad 1") && why[0].contains("not signed"));
+    for now in [0, 900, 1_800] {
+        sched.heartbeat(now, &refusing_beat("a"), &state);
+        sched.heartbeat(now, &refusing_beat("b"), &state);
+        let tick = sched.tick(now, &state);
+        assert!(tick.started.is_empty() && tick.finish.is_empty());
+    }
+    sched.heartbeat(2_000, &refusing_beat("a"), &state);
+    let tick = sched.tick(2_000, &state);
+    assert!(matches!(
+        &tick.finish[0].outcome,
+        Outcome::Failed(why) if why.contains("bad 1") && why.contains("not signed")
+    ));
+    assert_eq!(tick.finish[0].build, build);
+
+    // One that joins in time and takes the plugin runs the job.
+    let build = submit(&mut state, TERM, &[(&[], 2)]);
+    sched.tick(2_000, &state);
+    let mut other = bare("c");
+    other.refused.clear();
+    sched.register(2_100, other, &state);
+    let tick = sched.tick(2_100, &state);
+    assert_eq!(tick.started[0].machine, "c");
+    assert_eq!(tick.started[0].build, build);
+}
+
+fn refusing_beat(name: &str) -> Heartbeat {
+    let mut beat = beat(name, Vec::new());
+    beat.ready_set = 2;
+    beat.refused = vec![RefusedPlugin {
+        set: 2,
+        id: "bad".into(),
+        version: "1".into(),
+        reason: "not signed".into(),
+    }];
+    beat
 }

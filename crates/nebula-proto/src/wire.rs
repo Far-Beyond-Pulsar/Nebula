@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Changes whenever a message does. Both ends must match.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 /// The longest a leader holds a heartbeat or event request before answering.
 pub const HOLD_MS: u64 = 500;
 /// The most blob bytes one message carries.
@@ -126,6 +126,15 @@ pub struct Running {
     pub index: u32,
 }
 
+/// A plugin of a set an agent synced without: it runs none of its builders.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedPlugin {
+    pub set: u64,
+    pub id: String,
+    pub version: String,
+    pub reason: String,
+}
+
 /// What an agent says when it connects, and again to a new leader.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentInfo {
@@ -142,6 +151,8 @@ pub struct AgentInfo {
     pub host_version: Option<String>,
     /// The plugin set it is ready for; 0 for none.
     pub ready_set: u64,
+    /// The plugins it refused, in the sets it holds.
+    pub refused: Vec<RefusedPlugin>,
     /// The builders it can run without any plugin.
     pub builtin: Vec<BuilderRef>,
     pub running: Vec<Running>,
@@ -173,6 +184,8 @@ pub struct Heartbeat {
     pub events: Vec<AgentEvent>,
     /// Plugin sets it keeps for builds that may still run.
     pub held_sets: Vec<u64>,
+    /// The plugins it refused, in the sets it holds.
+    pub refused: Vec<RefusedPlugin>,
 }
 
 /// A job given to an agent.
@@ -225,6 +238,8 @@ pub struct AgentStatus {
     pub running: u32,
     pub ready_set: u64,
     pub sync_error: Option<String>,
+    /// The plugins it refused, in the sets it holds.
+    pub refused: Vec<RefusedPlugin>,
     pub paused: bool,
     pub alive: bool,
 }

@@ -192,6 +192,7 @@ async fn run_agent(
         toolchains: Vec::new(),
         host_version: None,
         ready_set: seen.ready_set,
+        refused: Vec::new(),
         builtin: vec![builtin()],
         running: seen.running.iter().map(|l| l.running).collect(),
         blobs: seen.blobs.iter().copied().collect(),
@@ -212,6 +213,7 @@ async fn run_agent(
                     dropped_blobs: Vec::new(),
                     events: Vec::new(),
                     held_sets: seen.held_sets.clone(),
+                    refused: Vec::new(),
                 }))
             } else {
                 Request::Register(Box::new(info(&seen)))

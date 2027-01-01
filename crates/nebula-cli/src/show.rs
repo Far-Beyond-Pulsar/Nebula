@@ -97,6 +97,24 @@ pub fn cluster(status: &ClusterStatus) -> String {
         ],
         &agents,
     ));
+    let refused: Vec<_> = status
+        .agents
+        .iter()
+        .flat_map(|a| {
+            a.refused.iter().map(|r| {
+                [
+                    a.name.clone(),
+                    format!("{} {}", r.id, r.version),
+                    r.set.to_string(),
+                    r.reason.clone(),
+                ]
+            })
+        })
+        .collect();
+    if !refused.is_empty() {
+        out.push('\n');
+        out.push_str(&table(["AGENT", "REFUSED PLUGIN", "SET", "WHY"], &refused));
+    }
     let builds: Vec<_> = status
         .builds
         .iter()

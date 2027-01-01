@@ -426,6 +426,16 @@ impl State {
         match change {
             PluginChange::Put(entry) => {
                 if !plugins.contains(&entry) {
+                    // The signing key is not held here, so the agents check
+                    // what a signature says; a file without one none of them
+                    // would take.
+                    let unsigned = entry.files.iter().find(|f| f.signature.is_none());
+                    if let Some(file) = unsigned.filter(|_| self.settings.require_signed_plugins) {
+                        return Applied::Error(format!(
+                            "plugin {} {}: {} is not signed, and signed plugins are required",
+                            entry.id, entry.version, file.name
+                        ));
+                    }
                     plugins.retain(|p| p.id != entry.id);
                     plugins.push(entry);
                     plugins.sort_by(|a, b| a.id.cmp(&b.id));
@@ -553,6 +563,31 @@ mod tests {
         state.apply(1, report(3, Outcome::Succeeded));
         assert!(state.builds[&id].finished.is_some());
         assert!(state.builds[&id].work.is_none());
+    }
+
+    #[test]
+    fn an_unsigned_file_is_taken_only_when_signing_is_off() {
+        let mut state = State::default();
+        let put = Command::ChangePlugins(Box::new(PluginChange::Put(PluginEntry {
+            id: "p".into(),
+            version: "1".into(),
+            host_version: "h".into(),
+            builders: Vec::new(),
+            files: vec![nebula_proto::PluginFile {
+                platform: "linux-x86_64".into(),
+                name: "p.so".into(),
+                blob: BlobId::of(b"p"),
+                size: 1,
+                signature: None,
+            }],
+        })));
+        assert!(matches!(state.apply(1, put.clone()), Applied::Error(_)));
+        assert_eq!(state.current, 0);
+        let off = Settings {
+            require_signed_plugins: false,
+        };
+        state.apply(1, Command::SetSettings(off));
+        assert_eq!(state.apply(1, put), Applied::Changed { set: 2 });
     }
 
     #[test]

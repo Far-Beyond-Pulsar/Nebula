@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nebula_proto::SetInfo;
+use nebula_proto::wire::RefusedPlugin;
+use nebula_proto::{PluginEntry, PluginFile, SetInfo};
 use tokio::sync::watch;
 
 use crate::{lock, Shared};
@@ -22,6 +23,8 @@ enum State {
         size: u64,
         /// Its signatures were checked.
         verified: bool,
+        /// The plugins left out of the folder.
+        refused: Vec<RefusedPlugin>,
     },
     Failed {
         error: String,
@@ -42,6 +45,7 @@ pub(crate) struct Report {
     pub ready_set: u64,
     pub sync_error: Option<String>,
     pub held_sets: Vec<u64>,
+    pub refused: Vec<RefusedPlugin>,
 }
 
 impl Sets {
@@ -96,7 +100,17 @@ impl Sets {
             Some(State::Failed { error, .. }) => Some(error.clone()),
             _ => None,
         };
+        let refused = held_sets
+            .iter()
+            .filter_map(|number| match states.get(number) {
+                Some(State::Ready { refused, .. }) => Some(refused),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
         Report {
+            refused,
             ready_set,
             sync_error,
             held_sets,
@@ -166,10 +180,11 @@ pub(crate) fn request(shared: &Arc<Shared>, info: SetInfo) {
         let n = sets.next_dir.fetch_add(1, Ordering::Relaxed);
         let dir = sets.root.join(format!("{number}-{n}"));
         let state = match sync(&shared, &info, require, &dir).await {
-            Ok(size) => State::Ready {
+            Ok((size, refused)) => State::Ready {
                 dir,
                 size,
                 verified: require,
+                refused,
             },
             Err(error) => {
                 tracing::warn!("plugin set {number}: {error}");
@@ -193,42 +208,84 @@ fn plain_name(name: &str) -> bool {
     matches!(parts.next(), Some(Component::Normal(part)) if part == name) && parts.next().is_none()
 }
 
-/// Put this platform's files of `info` into `dir`; returns their size.
-async fn sync(shared: &Shared, info: &SetInfo, require: bool, dir: &Path) -> Result<u64, String> {
+/// This platform's files of `plugin`, or why the plugin is refused.
+fn accept<'a>(
+    shared: &Shared,
+    plugin: &'a PluginEntry,
+    require: bool,
+    names: &HashSet<&str>,
+) -> Result<Vec<&'a PluginFile>, String> {
     let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let mut files: Vec<&PluginFile> = Vec::new();
+    for (index, file) in plugin.files.iter().enumerate() {
+        if file.platform != platform {
+            continue;
+        }
+        let name = &file.name;
+        let Some(host_version) = &shared.host_version else {
+            return Err("this agent has no builder host".into());
+        };
+        if plugin.host_version != *host_version {
+            return Err(format!(
+                "{name} was built for host {}, not {host_version}",
+                plugin.host_version
+            ));
+        }
+        if require {
+            let Some(key) = &shared.config.public_key else {
+                return Err("signed plugins are required and this agent has no public key".into());
+            };
+            if !key.verify(plugin, index) {
+                return Err(format!("{name} is not signed by this agent's key"));
+            }
+        }
+        if !plain_name(name)
+            || names.contains(name.as_str())
+            || files.iter().any(|other| other.name == *name)
+        {
+            return Err(format!("{name} has a name that cannot be used"));
+        }
+        files.push(file);
+    }
+    Ok(files)
+}
+
+/// Put this platform's files of the plugins of `info` that are accepted into
+/// `dir`, which is what the host is given. Returns their size and the plugins
+/// refused.
+async fn sync(
+    shared: &Shared,
+    info: &SetInfo,
+    require: bool,
+    dir: &Path,
+) -> Result<(u64, Vec<RefusedPlugin>), String> {
     let mut names = HashSet::new();
     let mut files = Vec::new();
+    let mut refused = Vec::new();
     let mut size = 0u64;
     for plugin in &info.plugins {
-        for (index, file) in plugin.files.iter().enumerate() {
-            if file.platform != platform {
-                continue;
-            }
-            let what = format!("{} {}: {}", plugin.id, plugin.version, file.name);
-            let Some(host_version) = &shared.host_version else {
-                return Err("this agent has no builder host".into());
-            };
-            if plugin.host_version != *host_version {
-                return Err(format!(
-                    "{what} was built for host {}, not {host_version}",
-                    plugin.host_version
-                ));
-            }
-            if require {
-                let Some(key) = &shared.config.public_key else {
-                    return Err(
-                        "signed plugins are required and this agent has no public key".into(),
-                    );
-                };
-                if !key.verify(plugin, index) {
-                    return Err(format!("{what} is not signed by this agent's key"));
+        match accept(shared, plugin, require, &names) {
+            Ok(accepted) => {
+                for file in accepted {
+                    names.insert(file.name.as_str());
+                    size = size.saturating_add(file.size);
+                    files.push(file);
                 }
             }
-            if !plain_name(&file.name) || !names.insert(file.name.as_str()) {
-                return Err(format!("{what} has a name that cannot be used"));
+            Err(reason) => {
+                tracing::warn!(
+                    "plugin set {}: refusing plugin {} {}: {reason}",
+                    info.number,
+                    plugin.id,
+                    plugin.version
+                );
+                refused.push(RefusedPlugin {
+                    set: info.number,
+                    id: plugin.id.clone(),
+                    version: plugin.version.clone(),
+                    reason,
+                });
             }
-            size = size.saturating_add(file.size);
-            files.push(file);
         }
     }
     if size > shared.config.set_limit {
@@ -249,5 +306,5 @@ async fn sync(shared: &Shared, info: &SetInfo, require: bool, dir: &Path) -> Res
             fs::copy(&from, &to).map_err(|e| e.to_string())?;
         }
     }
-    Ok(size)
+    Ok((size, refused))
 }

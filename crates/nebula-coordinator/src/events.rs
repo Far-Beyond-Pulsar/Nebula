@@ -381,6 +381,7 @@ mod tests {
             toolchains: Vec::new(),
             host_version: None,
             ready_set: 0,
+            refused: Vec::new(),
             builtin: vec![BuilderRef {
                 id: "k".into(),
                 version: 0,

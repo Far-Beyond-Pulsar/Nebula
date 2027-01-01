@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use nebula_client::proto::wire::{JobState, Verdict};
-use nebula_client::proto::{BuilderRef, Settings};
+use nebula_client::proto::wire::Verdict;
+use nebula_client::proto::{BuilderRef, Outcome, Settings};
+use nebula_net::{sign, Key};
 
 use crate::cluster::{ensure, Build, Cluster, Job, STUCK};
 use crate::{cache, rustc, Result};
@@ -50,7 +51,7 @@ pub const NAMES: [(&str, &str); 17] = [
     ),
     (
         "unsigned-plugin",
-        "unsigned and altered plugins are refused, a signed build still runs",
+        "bad plugins are refused, signed builds still run beside them",
     ),
     (
         "signing-off",
@@ -333,21 +334,31 @@ async fn follow_failover(c: &Cluster) -> Result<()> {
     c.check(&build, &followed?).await
 }
 
-/// Wait until every agent says it refuses the plugin of this id and version.
+/// Wait until every agent says it refuses the plugin of this id and version,
+/// and no other.
 async fn refused(c: &Cluster, id: &str, version: &str) -> Result<()> {
     let start = Instant::now();
     let why = format!("{id} {version}: {id}.json is not signed by this agent's key");
     loop {
-        let errors = c.sync_errors().await?;
-        if errors.len() == c.agents.len() && errors.values().all(|e| e.as_deref() == Some(&why)) {
+        let refusals = c.refusals().await?;
+        if refusals.len() == c.agents.len()
+            && refusals.values().all(|r| r == std::slice::from_ref(&why))
+        {
             println!("      every agent: {why}");
             return Ok(());
         }
         ensure(start.elapsed() < STUCK, || {
-            format!("the agents did not all refuse the set: {errors:?}")
+            format!("the agents did not all refuse the plugin: {refusals:?}")
         })?;
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A job of the builder that only the plugin "bad" offers.
+fn bad_job(version: u32) -> Job {
+    let mut job = Job::sleep("test.burn", 100);
+    job.version = version;
+    job
 }
 
 async fn unsigned_plugin(c: &Cluster) -> Result<()> {
@@ -356,70 +367,100 @@ async fn unsigned_plugin(c: &Cluster) -> Result<()> {
     c.submit(&signed).await?;
     c.partway(&signed, 0).await?;
 
-    let mut altered_file = c.plugin("bad", "2", &[("test.burn", 1)]).await?;
+    // A file with no signature at all is not even taken into a set.
+    let unsigned = c.plugin("bad", "1", &[("test.burn", 5)]).await?;
+    let answer = c.put(unsigned).await;
+    ensure(
+        matches!(&answer, Err(e) if e.to_string().contains("not signed")),
+        || format!("an unsigned plugin was answered with {answer:?}"),
+    )?;
+
+    let stranger = sign::Private::new(&Key::generate());
+    let mut strangers = c.plugin("bad", "2", &[("test.burn", 6)]).await?;
+    stranger.sign(&mut strangers);
+    let mut altered_file = c.plugin("bad", "3", &[("test.burn", 7)]).await?;
     c.signing.sign(&mut altered_file);
     altered_file.files[0].blob = c.client.upload(b"something else".to_vec()).await?;
-    let mut altered_claim = c.plugin("bad", "3", &[("test.burn", 1)]).await?;
+    let mut altered_claim = c.plugin("bad", "4", &[("test.burn", 8)]).await?;
     c.signing.sign(&mut altered_claim);
-    altered_claim.builders[0].builder.version = 2;
+    altered_claim.builders[0].builder.version = 9;
     let cases = [
-        ("unsigned", c.plugin("bad", "1", &[("test.burn", 1)]).await?),
+        ("signed with another key", strangers),
         ("with its file changed after signing", altered_file),
         ("with its builders changed after signing", altered_claim),
     ];
 
-    let mut held_back = Vec::new();
     for (how, entry) in cases {
         println!("      a plugin {how}");
         let version = entry.builders[0].builder.version;
         let named = entry.version.clone();
         c.put(entry).await?;
+        // Sent before the agents can all have said they refuse it, this is
+        // either refused at once or accepted and then failed.
+        let early = Build::new(how, vec![bad_job(version)]);
+        match c.submit_once(&early).await {
+            Ok(_) => {
+                let followed = c.follow(early.id).await?;
+                let ends = followed.ends.get(&0);
+                ensure(
+                    matches!(ends.map(Vec::as_slice), Some([Outcome::Failed(why)]) if why.contains("refused plugin bad")),
+                    || format!("the build of a plugin {how} ended with {ends:?}"),
+                )?;
+                println!("      accepted, then failed: {ends:?}");
+            }
+            Err(error) => ensure(error.to_string().contains("plugin bad"), || {
+                format!("the build of a plugin {how} was refused with {error}")
+            })?,
+        }
         refused(c, "bad", &named).await?;
-        let mut job = Job::sleep("test.burn", 100);
-        job.version = version;
-        let build = Build::new(how, vec![job]);
-        c.submit(&build).await?;
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        let state = c.client.status(build.id).await?.jobs;
-        ensure(state == [JobState::Waiting], || {
-            format!("the build of a plugin {how} is {state:?}")
+        // What is signed goes on, also under the set that holds the bad one.
+        let beside = Build::standard("beside the bad one", 200);
+        let set = c.submit(&beside).await?;
+        ensure(set > good.number, || {
+            "the new build is not under the new set".into()
         })?;
-        held_back.push(build);
+        c.finishes(&beside).await?;
+        let builder = BuilderRef {
+            id: "test.burn".into(),
+            version,
+        };
+        let answer = c.client.check_build(vec![builder], Vec::new()).await?;
+        ensure(
+            matches!(&answer.verdict, Verdict::WillNot(why) if why.iter().any(|w| w.contains("plugin bad"))),
+            || format!("the check of a plugin {how} says {:?}", answer.verdict),
+        )?;
+        let late = c
+            .submit_once(&Build::new(how, vec![bad_job(version)]))
+            .await;
+        ensure(
+            matches!(&late, Err(e) if e.to_string().contains("plugin bad")),
+            || format!("the build of a plugin {how} was answered with {late:?}"),
+        )?;
     }
     // The build accepted before runs to its end under the set it had.
     c.finishes(&signed).await?;
     ensure(c.client.status(signed.id).await?.set == good.number, || {
         "the signed build changed its plugin set".into()
     })?;
-    // Nothing ran what was refused. Cancelling ends those builds.
-    for build in held_back {
-        let state = c.client.status(build.id).await?.jobs;
-        ensure(state == [JobState::Waiting], || {
-            format!("{} is {state:?}", build.name)
-        })?;
-        c.client.cancel(build.id).await?;
-        c.follow(build.id).await?;
-    }
-    // Taking the bad plugin out lets the agents work again.
     c.client.remove_plugin("bad", None).await?;
-    c.healthy().await?;
-    let after = Build::standard("signed again", 200);
-    c.submit(&after).await?;
-    c.finishes(&after).await?;
-    Ok(())
+    c.healthy().await
 }
 
 async fn signing_off(c: &Cluster) -> Result<()> {
-    let entry = c.plugin("loose", "1", &[("test.burn", 1)]).await?;
-    c.put(entry).await?;
-    refused(c, "loose", "1").await?;
+    let entry = c.plugin("loose", "1", &[("test.burn", 5)]).await?;
+    let answer = c.put(entry.clone()).await;
+    ensure(
+        matches!(&answer, Err(e) if e.to_string().contains("not signed")),
+        || format!("an unsigned plugin was answered with {answer:?}"),
+    )?;
     c.client
         .set_settings(Settings {
             require_signed_plugins: false,
         })
         .await?;
+    c.put(entry).await?;
     c.healthy().await?;
-    let mut jobs = vec![Job::sleep("test.burn", 300)];
+    let mut jobs = vec![bad_job(5)];
     jobs.push(Job::new("test.echo", "after the unsigned one ", &[0]));
     let build = Build::new("unsigned accepted", jobs);
     c.submit(&build).await?;

@@ -50,6 +50,9 @@ struct Args {
     /// A job whose inputs no agent holds fails after this long.
     #[arg(long, env = "NEBULA_BLOB_WAIT_MS", default_value_t = 60_000)]
     blob_wait_ms: u64,
+    /// A job whose plugin every capable agent refuses fails after this long.
+    #[arg(long, env = "NEBULA_REFUSED_WAIT_MS", default_value_t = 30_000)]
+    refused_wait_ms: u64,
 }
 
 fn peer(text: &str) -> Result<(u64, String), String> {
@@ -80,6 +83,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         grace_ms: args.grace_ms,
         memory_floor: args.memory_floor_mib << 20,
         blob_wait_ms: args.blob_wait_ms,
+        refused_wait_ms: args.refused_wait_ms,
     };
     let listener = TcpListener::bind(&args.listen).await?;
     let coordinator = Coordinator::start(config, listener).await?;

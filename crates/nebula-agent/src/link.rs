@@ -186,6 +186,7 @@ fn heartbeat(shared: &Shared, current_set: u64) -> (Request, Sent) {
         dropped_blobs: changes.dropped.iter().copied().collect(),
         events: events.iter().map(|(_, event)| event.clone()).collect(),
         held_sets: sets.held_sets,
+        refused: sets.refused,
     };
     let sent = Sent {
         events,
@@ -199,6 +200,7 @@ async fn register(shared: &Arc<Shared>, current_set: u64) -> Result<Response, Er
     // What is listed below makes earlier changes old news.
     let _ = shared.store.take_changes();
     let config = &shared.config;
+    let sets = shared.sets.report(current_set);
     let info = AgentInfo {
         name: config.name.clone(),
         blob_addr: config.advertise.clone().unwrap_or_default(),
@@ -209,7 +211,8 @@ async fn register(shared: &Arc<Shared>, current_set: u64) -> Result<Response, Er
         memory_bytes: machine::memory().0,
         toolchains: shared.toolchains.clone(),
         host_version: shared.host_version.clone(),
-        ready_set: shared.sets.report(current_set).ready_set,
+        ready_set: sets.ready_set,
+        refused: sets.refused,
         builtin: config.builtins.iter().map(|b| b.builder()).collect(),
         running: running(shared),
         blobs: shared.store.list(),

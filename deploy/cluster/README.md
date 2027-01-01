@@ -56,8 +56,8 @@ known. Containers have no graphics card, so each agent offers a pretend one
 | `quorum-loss` | Two of the three coordinators die. Nothing is accepted until they are back, and then the build ends. |
 | `restart-coordinators` | All coordinators are killed and started again. The plugin set, the settings, finished builds and a running build are kept. |
 | `follow-failover` | A client follows a build of 48 jobs across two changes of leader and loses or repeats no outcome. |
-| `unsigned-plugin` | Every agent refuses an unsigned plugin, one whose file was changed after signing and one whose builder list was changed. A signed build accepted before runs to its end. |
-| `signing-off` | With signatures no longer required, an unsigned plugin runs. |
+| `unsigned-plugin` | A plugin with an unsigned file is not taken into a set. Every agent refuses one signed with another key, one whose file was changed after signing and one whose builder list was changed, and only that plugin: new signed builds run while it is in the set. A build that needs its builder is refused, or, if it was accepted before the agents said so, fails naming the plugin. |
+| `signing-off` | An unsigned plugin is not taken while signatures are required; without that it is taken and runs. |
 | `plugin-update` | A plugin is updated while a build runs, and agents restart. The build finishes on the old version and a new one uses the new version. |
 | `cancel-and-fail` | A failing job, the jobs that need it, and a build cancelled after a change of leader all end. |
 | `random-killer` | Forty builds run at once while machines are killed or cut off at random. |
@@ -68,9 +68,11 @@ The random killer follows a seed, so `NEBULA_TEST_SEED=7` chooses the same
 builds and the same faults again. The timing of a real cluster still differs
 from run to run, so a failure may take several runs to appear.
 
-One thing the test does not require: while an unsigned plugin is in the current
-set, agents refuse the whole set, so a build accepted under that set never
-starts, even after the plugin is removed. The test cancels such builds.
+An agent leaves a plugin it refuses out of the folder its builder host reads
+and syncs the others; `nebula status` lists what each agent refused and why. A
+build that needs a builder which every agent that could run it has refused
+fails after `NEBULA_REFUSED_WAIT_MS` (30 seconds by default, 5 in this test),
+in which an agent with another key or platform can join and take it.
 
 ## Memory and settings
 

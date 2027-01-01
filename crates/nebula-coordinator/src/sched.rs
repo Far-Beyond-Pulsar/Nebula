@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use nebula_proto::wire::{
     AgentInfo, AgentStatus, CheckAnswer, Heartbeat, JobResult, Lease, Location, Orders,
-    Requirements, Running, Verdict,
+    RefusedPlugin, Requirements, Running, Verdict,
 };
 use nebula_proto::{
     BlobId, BuildId, BuilderInfo, BuilderRef, JobId, LaneKind, Outcome, PluginEntry, PluginSet,
@@ -28,6 +28,8 @@ const COPY_EVERY_MS: u64 = 500;
 const COPY_RETRY_MS: u64 = 10_000;
 /// The most copies ordered in one pass.
 const COPIES_PER_PASS: usize = 256;
+/// The most refused plugins kept of one agent.
+const MAX_REFUSED: usize = 1_000;
 /// The most holders of a blob looked at when choosing where a job runs.
 const AFFINITY_SCAN: usize = 64;
 /// How long after a job is done its machine's last lines are still taken.
@@ -48,6 +50,9 @@ pub struct SchedConfig {
     pub memory_floor: u64,
     /// A job whose blobs no agent holds fails after this long.
     pub blob_wait_ms: u64,
+    /// A job whose builder every agent that could run it refuses fails after
+    /// this long, in which one that accepts the plugin may join.
+    pub refused_wait_ms: u64,
 }
 
 impl Default for SchedConfig {
@@ -57,6 +62,7 @@ impl Default for SchedConfig {
             grace_ms: 3_000,
             memory_floor: 1 << 30,
             blob_wait_ms: 60_000,
+            refused_wait_ms: 30_000,
         }
     }
 }
@@ -64,7 +70,7 @@ impl Default for SchedConfig {
 type Key = (BuildId, JobId);
 
 struct Agent {
-    /// As registered, with `running` and `blobs` taken out.
+    /// As registered, with `running`, `blobs` and `refused` taken out.
     info: AgentInfo,
     blobs: HashSet<BlobId>,
     free_memory: u64,
@@ -72,6 +78,7 @@ struct Agent {
     ready_set: u64,
     held_sets: Vec<u64>,
     sync_error: Option<String>,
+    refused: Vec<RefusedPlugin>,
     seen: u64,
     /// The jobs leased to it.
     leases: BTreeSet<Key>,
@@ -189,17 +196,35 @@ fn can_load(info: &AgentInfo, plugin: &PluginEntry) -> bool {
         })
 }
 
-fn offering<'a>(plugins: &'a [PluginEntry], builder: &BuilderRef) -> Option<&'a PluginEntry> {
+fn offering<'a>(
+    plugins: &'a [PluginEntry],
+    builder: &'a BuilderRef,
+) -> impl Iterator<Item = &'a PluginEntry> {
     plugins
         .iter()
-        .find(|p| p.builders.iter().any(|b| b.builder == *builder))
+        .filter(move |p| p.builders.iter().any(|b| b.builder == *builder))
+}
+
+/// Why the agent refused `plugin` of set `set`, if it did.
+fn refusal<'a>(agent: &'a Agent, set: u64, plugin: &PluginEntry) -> Option<&'a str> {
+    agent
+        .refused
+        .iter()
+        .find(|r| r.set == set && r.id == plugin.id && r.version == plugin.version)
+        .map(|r| r.reason.as_str())
+}
+
+/// Whether the machine's host can load `plugin` of set `set`, and it has not
+/// refused it.
+fn takes(agent: &Agent, set: u64, plugin: &PluginEntry) -> bool {
+    can_load(&agent.info, plugin) && refusal(agent, set, plugin).is_none()
 }
 
 /// Whether the machine can run `builder` of set `set` now.
 fn ready(agent: &Agent, state: &State, set: u64, builder: &BuilderRef) -> bool {
     agent.info.builtin.contains(builder)
         || ((agent.ready_set == set || agent.held_sets.contains(&set))
-            && offering(state.plugins(set), builder).is_some_and(|p| can_load(&agent.info, p)))
+            && offering(state.plugins(set), builder).any(|p| takes(agent, set, p)))
 }
 
 /// Mix a machine's name and a blob into a score, the same on every coordinator.
@@ -253,6 +278,8 @@ pub struct Scheduler {
     looked: HashSet<Key>,
     missing: HashMap<Key, u64>,
     suspects: BTreeMap<Key, Suspect>,
+    /// Since when every agent that could run a job has refused its plugin.
+    refusing: HashMap<Key, u64>,
     /// Since when each output of an unfinished build has had no holder, and
     /// `None` once its job was given out to be run again.
     gone: HashMap<(Key, BlobId), Option<u64>>,
@@ -277,6 +304,7 @@ impl Scheduler {
             looked: HashSet::new(),
             missing: HashMap::new(),
             suspects: BTreeMap::new(),
+            refusing: HashMap::new(),
             gone: HashMap::new(),
             chains: HashMap::new(),
             copied: HashMap::new(),
@@ -322,6 +350,8 @@ impl Scheduler {
     pub fn register(&mut self, now: u64, mut info: AgentInfo, state: &State) {
         let name = info.name.clone();
         let running = std::mem::take(&mut info.running);
+        let mut refused = std::mem::take(&mut info.refused);
+        refused.truncate(MAX_REFUSED);
         let blobs = std::mem::take(&mut info.blobs);
         // An agent that registers again may have restarted: what it was seen to
         // run and no longer does is lost. What it never confirmed is sent again.
@@ -357,6 +387,7 @@ impl Scheduler {
                 ready_set: info.ready_set,
                 held_sets: Vec::new(),
                 sync_error: None,
+                refused,
                 seen: now,
                 leases,
                 reported: Vec::new(),
@@ -385,6 +416,7 @@ impl Scheduler {
         agent.ready_set = beat.ready_set;
         agent.held_sets.clone_from(&beat.held_sets);
         agent.sync_error.clone_from(&beat.sync_error);
+        agent.refused = beat.refused.iter().take(MAX_REFUSED).cloned().collect();
         let dropped: Vec<BlobId> = beat
             .dropped_blobs
             .iter()
@@ -704,6 +736,7 @@ impl Scheduler {
         self.looked.retain(&open);
         self.lost.retain(|k, _| open(k));
         self.missing.retain(|k, _| open(k));
+        self.refusing.retain(|k, _| open(k));
         self.chains
             .retain(|id, _| state.builds.get(id).is_some_and(|b| b.finished.is_none()));
     }
@@ -816,6 +849,8 @@ impl Scheduler {
             .collect();
         let mut classes: HashMap<Class, VecDeque<usize>> = HashMap::new();
         let grace = self.in_grace(now);
+        let any_refused = self.agents.values().any(|a| !a.refused.is_empty());
+        let mut refusals: HashMap<Class, Option<String>> = HashMap::new();
         let none = Requirements::default();
         for (key, build) in jobs {
             let Some(work) = &build.work else { continue };
@@ -876,6 +911,19 @@ impl Scheduler {
                 memory: needs.memory_bytes,
                 video: needs.video_memory_bytes,
             };
+            if any_refused {
+                let why = refusals
+                    .entry(class.clone())
+                    .or_insert_with(|| self.refused_by_all(state, &class, needs));
+                if let Some(why) = why.clone() {
+                    let since = *self.refusing.entry(key).or_insert(now);
+                    if now.saturating_sub(since) >= self.config.refused_wait_ms {
+                        self.fail(key, why, tick);
+                    }
+                    continue;
+                }
+            }
+            self.refusing.remove(&key);
             let agents = &self.agents;
             let candidates = classes.entry(class).or_insert_with_key(|class| {
                 (0..slots.len())
@@ -974,6 +1022,34 @@ impl Scheduler {
                 index,
             });
         }
+    }
+
+    /// Why no agent will run this kind of job, if every agent that otherwise
+    /// could has refused the plugins that offer it.
+    fn refused_by_all(&self, state: &State, class: &Class, needs: &Requirements) -> Option<String> {
+        let mut why = None;
+        for agent in self.agents.values() {
+            if !meets(&agent.info, class.lane, needs) {
+                continue;
+            }
+            if agent.info.builtin.contains(&class.builder) {
+                return None;
+            }
+            for plugin in offering(state.plugins(class.set), &class.builder) {
+                if !can_load(&agent.info, plugin) {
+                    continue;
+                }
+                // One that has not said it refuses may yet run it.
+                let reason = refusal(agent, class.set, plugin)?;
+                why.get_or_insert_with(|| {
+                    format!(
+                        "every agent that could run it refused plugin {} {}: {reason}",
+                        plugin.id, plugin.version
+                    )
+                });
+            }
+        }
+        why
     }
 
     fn fail(&mut self, key: Key, why: String, tick: &mut Tick) {
@@ -1190,6 +1266,7 @@ impl Scheduler {
                 running: a.leases.len() as u32,
                 ready_set: a.ready_set,
                 sync_error: a.sync_error.clone(),
+                refused: a.refused.clone(),
                 paused: a.paused,
                 alive: true,
             })
@@ -1238,7 +1315,7 @@ impl Scheduler {
             {
                 continue;
             }
-            match self.capable(plugins, need) {
+            match self.capable(state.current, plugins, need) {
                 Err(why) => missing.push(why),
                 Ok(count @ 1..=2) => {
                     let what = need.builder.as_ref().map_or("a job".to_string(), |b| {
@@ -1268,8 +1345,8 @@ impl Scheduler {
     }
 
     /// How many agents could take `need`, or what none of them has.
-    fn capable(&self, plugins: &[PluginEntry], need: &Need) -> Result<usize, String> {
-        let mut left: Vec<&AgentInfo> = self.agents.values().map(|a| &a.info).collect();
+    fn capable(&self, set: u64, plugins: &[PluginEntry], need: &Need) -> Result<usize, String> {
+        let mut left: Vec<&Agent> = self.agents.values().collect();
         if left.is_empty() {
             return Err("no agent is connected".into());
         }
@@ -1277,17 +1354,30 @@ impl Scheduler {
         let mut what = "a job".to_string();
         if let Some(builder) = &need.builder {
             what = format!("builder \"{}\" version {}", builder.id, builder.version);
-            let plugin = offering(plugins, builder);
-            left.retain(|a| a.builtin.contains(builder) || plugin.is_some_and(|p| can_load(a, p)));
+            let offers: Vec<&PluginEntry> = offering(plugins, builder).collect();
+            let builtin = |a: &Agent| a.info.builtin.contains(builder);
+            left.retain(|a| builtin(a) || offers.iter().any(|p| can_load(&a.info, p)));
             if left.is_empty() {
-                let (id, version, host) =
-                    plugin.map_or(("engine", "", ""), |p| (&p.id, &p.version, &p.host_version));
+                let (id, version, host) = offers
+                    .first()
+                    .map_or(("engine", "", ""), |p| (&p.id, &p.version, &p.host_version));
                 return Err(format!(
                     "no agent can load plugin {id} {version} (host {host}, for its platform), which offers {what}"
                 ));
             }
-            if let Some(info) =
-                plugin.and_then(|p| p.builders.iter().find(|b| b.builder == *builder))
+            let refused = left
+                .iter()
+                .find_map(|a| offers.iter().find_map(|&p| Some((p, refusal(a, set, p)?))));
+            left.retain(|a| builtin(a) || offers.iter().any(|p| takes(a, set, p)));
+            if let (true, Some((p, reason))) = (left.is_empty(), refused) {
+                return Err(format!(
+                    "plugin {} {}, which offers {what}, is refused by every agent that could run it: {reason}",
+                    p.id, p.version
+                ));
+            }
+            if let Some(info) = offers
+                .iter()
+                .find_map(|p| p.builders.iter().find(|b| b.builder == *builder))
             {
                 lane = lane.or(Some(info.lane));
             }
@@ -1330,12 +1420,12 @@ impl Scheduler {
         for (add, name) in steps {
             add(&mut so_far, needs);
             let last = left.len();
-            left.retain(|a| has(a, &so_far));
+            left.retain(|a| has(&a.info, &so_far));
             if left.is_empty() && last > 0 {
                 return Err(format!("no agent that can run {what} has {}", name(needs)));
             }
         }
-        left.retain(|a| meets(a, lane, needs));
+        left.retain(|a| meets(&a.info, lane, needs));
         if left.is_empty() {
             return Err(format!(
                 "no agent that can run {what} has a {} lane for it",

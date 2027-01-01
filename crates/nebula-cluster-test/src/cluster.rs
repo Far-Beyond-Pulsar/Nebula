@@ -376,6 +376,12 @@ impl Cluster {
         }
     }
 
+    /// Send `build` once, for an answer that may be a refusal.
+    pub async fn submit_once(&self, build: &Build) -> Result<u64> {
+        let submission = self.submission(build).await?;
+        Ok(self.client.submit(&submission).await?)
+    }
+
     /// How many jobs are done, and how many run.
     pub async fn progress(&self, build: &Build) -> Result<(usize, usize)> {
         let status = self.client.status(build.id).await?;
@@ -548,21 +554,30 @@ impl Cluster {
         })
     }
 
-    /// The agents that are connected, by name, with their last sync error.
-    pub async fn sync_errors(&self) -> Result<HashMap<String, Option<String>>> {
-        Ok(self
-            .status()
-            .await?
+    /// The agents that are connected, by name, with the plugins of the
+    /// current set they refused, as "id version: why".
+    pub async fn refusals(&self) -> Result<HashMap<String, Vec<String>>> {
+        let status = self.status().await?;
+        let set = status.set;
+        Ok(status
             .agents
             .into_iter()
-            .map(|a| (a.name, a.sync_error))
+            .map(|a| {
+                let refused = a
+                    .refused
+                    .iter()
+                    .filter(|r| r.set == set)
+                    .map(|r| format!("{} {}: {}", r.id, r.version, r.reason))
+                    .collect();
+                (a.name, refused)
+            })
             .collect())
     }
 }
 
 #[derive(Default)]
 pub struct Followed {
-    ends: HashMap<u32, Vec<Outcome>>,
+    pub ends: HashMap<u32, Vec<Outcome>>,
     /// How often each job was given to an agent, as far as events tell.
     pub starts: HashMap<u32, u32>,
     pub logs: Vec<String>,
