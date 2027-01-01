@@ -25,9 +25,19 @@ pub(crate) fn skipped_dir(path: &Path) -> bool {
         || path.join("CACHEDIR.TAG").is_file()
 }
 
+/// `path` without the `\\?\` that Windows puts before a canonical path: rustc
+/// lists the crates it loaded that way, and a compiler cannot take one as its
+/// working folder.
+pub(crate) fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
 /// `path` as an absolute path, read from `cwd`.
 pub fn absolute(cwd: &Path, path: &str) -> PathBuf {
-    let joined = cwd.join(path);
+    let joined = plain(cwd.join(path));
     // Dropping "." keeps one file under one name.
     joined
         .components()
@@ -275,6 +285,14 @@ mod tests {
         );
         assert_eq!(read.files, ["src/lib.rs", "/a b/c.rs", "/deps/libd.rmeta"]);
         assert_eq!(read.env, ["OUT_DIR", "UNSET"]);
+    }
+
+    #[test]
+    fn a_verbatim_windows_path_is_made_plain() {
+        assert_eq!(plain(r"\\?\C:\w\a".into()), PathBuf::from(r"C:\w\a"));
+        for kept in [r"C:\w", r"\\?\UNC\host\share", "/w"] {
+            assert_eq!(plain(kept.into()), PathBuf::from(kept));
+        }
     }
 
     #[test]

@@ -20,6 +20,7 @@ use std::time::Duration;
 use nebula_proto::BlobId;
 
 use crate::args::render;
+use crate::gather::plain;
 use crate::manifest::{decode, encode, Answer, Manifest, OutputFile};
 use crate::temp::TempDir;
 use crate::toolchain::{resolve, Toolchain};
@@ -49,6 +50,11 @@ fn under(root: &Path, path: &str) -> io::Result<PathBuf> {
     Ok(out)
 }
 
+/// `error`, saying which file it was about.
+fn at(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 fn utf8(path: &Path) -> io::Result<&str> {
     path.to_str()
         .ok_or_else(|| io::Error::other(format!("{path:?} is not UTF-8")))
@@ -66,15 +72,6 @@ fn moved(root: &Path, path: &str) -> io::Result<String> {
 
 fn contains(bytes: &[u8], needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle)
-}
-
-/// `path` without the `\\?\` that Windows puts before a canonical path, which
-/// a compiler cannot take as its working folder.
-fn plain(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => path,
-    }
 }
 
 /// The drive letters of the paths a Windows machine sent; none from elsewhere.
@@ -196,15 +193,17 @@ fn compile(
     }
 
     for dir in &manifest.dirs {
-        std::fs::create_dir_all(under(&root, dir)?)?;
+        let dir = under(&root, dir)?;
+        std::fs::create_dir_all(&dir).map_err(|e| at(&dir, e))?;
     }
     let mut given = BTreeSet::new();
     for file in &manifest.files {
         let to = under(&root, &file.path)?;
         if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(|e| at(parent, e))?;
         }
-        std::fs::copy(fetch_blob(file.blob).map_err(io::Error::other)?, &to)?;
+        let from = fetch_blob(file.blob).map_err(io::Error::other)?;
+        std::fs::copy(from, &to).map_err(|e| at(&to, e))?;
         given.insert(to);
     }
     log(&format!("{} input files", manifest.files.len()));
@@ -327,6 +326,5 @@ mod tests {
         assert_eq!(text, br"C:\p\a.rs: x");
         let json = without_root(br#""D:\\w\\root\\C\\p\\a.rs""#, &windows);
         assert_eq!(json, br#""C:\\p\\a.rs""#);
-        assert_eq!(plain(r"\\?\C:\w".into()), PathBuf::from(r"C:\w"));
     }
 }

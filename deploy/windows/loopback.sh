@@ -6,6 +6,8 @@
 # its own system and processor. The keys are made for the run and never printed.
 # NEBULA_WORK is the folder to work in, best a short path; on Windows,
 # RUSTUP_X64_HOME keeps the x86_64 toolchain out of the machine's own rustup.
+# ROUNDS (2) is how often the crates are built each way; OWN_ARM64=0 leaves out
+# the build with the machine's own ARM64 toolchain.
 # On other systems it uses the machine's toolchain, to try the script itself.
 set -eo pipefail
 
@@ -101,19 +103,19 @@ build() {
 }
 through=(RUSTC_WRAPPER="$(native "$work/bin/nebula-rustc$exe")" NEBULA_COORDINATORS="$cluster"
     NEBULA_RUSTC_MIN_SOURCE_KB=0 NEBULA_RUSTC_QUEUE_MS=60000)
-for round in 1 2; do
+for round in $(seq "${ROUNDS:-2}"); do
     build "without-cluster-$round" "$target"
     build "through-cluster-$round" "$target" "${through[@]}" NEBULA_RUSTC_LOG="$(native "$work/wrapper-$round.log")"
     echo "round $round: $(grep -c 'compiled on the cluster' "$work/wrapper-$round.log" || true) compiles ran on the agent; compiled here:"
     grep 'compiling here' "$work/wrapper-$round.log" | sed 's/^/  /' || true
 done
 # Cargo reads the dep-info the agent sent back: nothing may be built again.
-env CARGO_TARGET_DIR="$(native "$work/t-through-cluster-2")" "${through[@]}" \
+env CARGO_TARGET_DIR="$(native "$work/t-through-cluster-${ROUNDS:-2}")" "${through[@]}" \
     cargo build -v --release --locked --offline -j "$jobs" -p "$crate" --target "$target" >"$work/again.out" 2>&1
 again=$(grep -cE '^ *(Compiling|Dirty) ' "$work/again.out" || true)
 echo "built again by a second cargo build: $again lines"
 grep -E '^ *Dirty ' "$work/again.out" | head -n 5 || true
-if [ -n "$arm_bin" ]; then
+if [ -n "$arm_bin" ] && [ "${OWN_ARM64:-1}" != 0 ]; then
     (
         export PATH="$arm_bin:$PATH"
         triple=aarch64-pc-windows-msvc
