@@ -31,6 +31,11 @@ pub const MAX_RESULTS: usize = 50_000;
 const MAX_MESSAGE_BYTES: usize = 512;
 /// How often a job runs again because its output was lost, before it fails.
 const MAX_REBUILDS: u32 = 3;
+/// The most builds whose cell the root remembers, oldest forgotten first. A
+/// cell that still holds a forgotten one tells the root again.
+pub const MAX_OWNED: usize = 100_000;
+/// The most removals of unsafe plugins kept for cells that have not heard.
+const MAX_REMOVALS: usize = 64;
 
 /// A change to the state, as it is written in the log.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -48,6 +53,70 @@ pub enum Command {
     Cancel(BuildId),
     ChangePlugins(Box<PluginChange>),
     SetSettings(Settings),
+
+    // The root only.
+    /// A cell exists, and is up, with these coordinators.
+    CellUp {
+        cell: String,
+        coordinators: Vec<String>,
+    },
+    CellDown(String),
+    /// Give `build` to `cell`, unless a cell that is up has it.
+    Own {
+        build: BuildId,
+        cell: String,
+    },
+    /// `cell` did not take the build after all.
+    Release {
+        build: BuildId,
+        cell: String,
+    },
+
+    // A cell of a larger cluster only.
+    /// Take the root's plugin set and settings, and what it removed as unsafe.
+    Adopt {
+        set: Box<SetInfo>,
+        removals: Vec<Removal>,
+    },
+    /// Forget a build: another cell has it now, or a loan is over.
+    Drop(BuildId),
+    /// Run jobs of another cell's build. The jobs need no others; what each
+    /// reads besides its input is in `needed`.
+    Lend {
+        submission: Box<Submission>,
+        needed: Vec<Vec<BlobId>>,
+        set: u64,
+    },
+    /// Jobs of a build of this cell are run by `loan.cell`.
+    Borrow {
+        id: BuildId,
+        loan: Loan,
+    },
+    /// The jobs of the loan `.0` are this cell's to schedule again.
+    Return(BuildId),
+}
+
+/// Jobs of one build that another cell runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Loan {
+    pub build: BuildId,
+    pub cell: String,
+    pub jobs: Vec<JobId>,
+}
+
+/// A plugin removed as unsafe, numbered in the order of removal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Removal {
+    pub number: u64,
+    pub id: String,
+    pub reason: String,
+}
+
+/// What the root knows of a cell.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Cell {
+    pub coordinators: Vec<String>,
+    pub down: bool,
 }
 
 /// How one job ended.
@@ -80,6 +149,8 @@ pub enum Applied {
     Changed {
         set: u64,
     },
+    /// The cell that has the build.
+    Owner(String),
     Error(String),
 }
 
@@ -95,6 +166,9 @@ pub struct Work {
     pub graph: Graph,
     pub inputs: Vec<BlobId>,
     pub requirements: Vec<Requirements>,
+    /// For jobs lent by another cell, what each reads besides its input;
+    /// empty for a build of this cell, whose graph says it.
+    pub outside: Vec<Vec<BlobId>>,
     /// Encoded size of the submission.
     pub bytes: usize,
 }
@@ -116,6 +190,8 @@ pub struct Build {
     pub set: u64,
     /// The term of the leader that accepted it.
     pub term: u64,
+    /// It holds jobs lent by another cell, which is where the build is.
+    pub lent: bool,
     /// Its place in the order of acceptance.
     pub order: u64,
     /// Its place in the order of finishing.
@@ -139,8 +215,12 @@ impl Build {
     /// The outputs of the jobs `job` needs, in their order. `None` while one
     /// of them is not done, as when it runs again to remake its output.
     pub fn needed(&self, job: usize) -> Option<Vec<BlobId>> {
+        let work = self.work.as_ref()?;
+        if let Some(outside) = work.outside.get(job) {
+            return Some(outside.clone());
+        }
         let mut outputs = Vec::new();
-        for need in &self.work.as_ref()?.graph.jobs()[job].needs {
+        for need in &work.graph.jobs()[job].needs {
             outputs.extend(self.jobs[need.0 as usize].as_ref()?.output);
         }
         Some(outputs)
@@ -181,6 +261,17 @@ pub struct State {
     result_order: VecDeque<BlobId>,
     /// Counts acceptances and finishes.
     clock: u64,
+    /// The cells of a large cluster, in the root.
+    pub cells: BTreeMap<String, Cell>,
+    /// The cell of each build, in the root.
+    pub owners: BTreeMap<BuildId, String>,
+    /// The keys of `owners`, oldest first.
+    owner_order: VecDeque<BuildId>,
+    /// What other cells run for builds of this one, by the loan's id.
+    pub loans: BTreeMap<BuildId, Loan>,
+    pub removals: Vec<Removal>,
+    /// The number of the last removal made or taken.
+    pub removed: u64,
 }
 
 impl State {
@@ -210,8 +301,8 @@ impl State {
 
     /// Apply a command that the leader of `term` wrote.
     pub fn apply(&mut self, term: u64, command: Command) -> Applied {
-        match command {
-            Command::Submit { submission, set } => self.submit(term, *submission, set),
+        let applied = match command {
+            Command::Submit { submission, set } => self.submit(term, *submission, set, None),
             Command::Finish(reports) => {
                 for report in reports {
                     self.finish(report);
@@ -241,10 +332,106 @@ impl State {
                 }
                 Applied::Done
             }
-        }
+            Command::CellUp { cell, coordinators } => {
+                let down = false;
+                self.cells.insert(cell, Cell { coordinators, down });
+                Applied::Done
+            }
+            Command::CellDown(cell) => {
+                if let Some(cell) = self.cells.get_mut(&cell) {
+                    cell.down = true;
+                }
+                Applied::Done
+            }
+            Command::Own { build, cell } => Applied::Owner(self.own(build, cell)),
+            Command::Release { build, cell } => {
+                if self.owners.get(&build) == Some(&cell) {
+                    self.owners.remove(&build);
+                    self.owner_order.retain(|b| *b != build);
+                }
+                Applied::Done
+            }
+            Command::Adopt { set, removals } => {
+                self.adopt(*set, removals);
+                Applied::Done
+            }
+            Command::Drop(build) => {
+                if self.builds.remove(&build).is_some() {
+                    self.prune_sets();
+                }
+                Applied::Done
+            }
+            Command::Lend {
+                submission,
+                needed,
+                set,
+            } => self.submit(term, *submission, set, Some(needed)),
+            Command::Borrow { id, loan } => {
+                self.loans.insert(id, loan);
+                Applied::Done
+            }
+            Command::Return(loan) => {
+                self.loans.remove(&loan);
+                Applied::Done
+            }
+        };
+        self.prune_loans();
+        applied
     }
 
-    fn submit(&mut self, term: u64, submission: Submission, set: u64) -> Applied {
+    /// The cell that has `build`, which is `cell` if none that is up did.
+    fn own(&mut self, build: BuildId, cell: String) -> String {
+        if let Some(owner) = self.owners.get(&build) {
+            if self.cells.get(owner).is_some_and(|c| !c.down) {
+                return owner.clone();
+            }
+        }
+        if self.owners.insert(build, cell.clone()).is_none() {
+            self.owner_order.push_back(build);
+        }
+        while self.owners.len() > MAX_OWNED {
+            let Some(oldest) = self.owner_order.pop_front() else {
+                break;
+            };
+            self.owners.remove(&oldest);
+        }
+        cell
+    }
+
+    fn adopt(&mut self, set: SetInfo, removals: Vec<Removal>) {
+        for removal in removals {
+            if removal.number > self.removed {
+                self.purge_unsafe(&removal.id, &removal.reason);
+                self.removed = removal.number;
+            }
+        }
+        self.settings = set.settings;
+        self.current = set.number;
+        self.sets.insert(set.number, set.plugins);
+        self.prune_sets();
+    }
+
+    /// Forget the loans that have nothing left to do.
+    fn prune_loans(&mut self) {
+        let builds = &self.builds;
+        self.loans.retain(|_, loan| {
+            builds.get(&loan.build).is_some_and(|b| {
+                b.finished.is_none()
+                    && loan
+                        .jobs
+                        .iter()
+                        .any(|j| matches!(b.jobs.get(j.0 as usize), Some(None)))
+            })
+        });
+    }
+
+    fn submit(
+        &mut self,
+        term: u64,
+        submission: Submission,
+        set: u64,
+        outside: Option<Vec<Vec<BlobId>>>,
+    ) -> Applied {
         if let Some(build) = self.builds.get(&submission.build) {
             return Applied::Accepted { set: build.set };
         }
@@ -267,6 +454,7 @@ impl State {
                 label: submission.label,
                 set,
                 term,
+                lent: outside.is_some(),
                 order: self.clock,
                 finished: None,
                 jobs: vec![None; submission.graph.len()],
@@ -274,6 +462,7 @@ impl State {
                     graph: submission.graph,
                     inputs: submission.inputs,
                     requirements: submission.requirements,
+                    outside: outside.unwrap_or_default(),
                     bytes,
                 }),
                 done: 0,
@@ -447,6 +636,13 @@ impl State {
                 plugins.retain(|p| p.id != id);
                 if let Some(reason) = r#unsafe {
                     self.purge_unsafe(&id, &reason);
+                    self.removed += 1;
+                    let number = self.removed;
+                    let id = id.clone();
+                    self.removals.push(Removal { number, id, reason });
+                    if self.removals.len() > MAX_REMOVALS {
+                        self.removals.remove(0);
+                    }
                 }
                 if present {
                     self.add_set(plugins);

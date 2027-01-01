@@ -19,5 +19,8 @@ tracing-subscriber = { workspace = true }
 openraft = { workspace = true }
 bincode = { workspace = true, features = ["std", "serde"] }
 
+[dev-dependencies]
+uuid = { workspace = true }
+
 [lints]
 workspace = true

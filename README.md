@@ -63,6 +63,43 @@ ser.serialize(&output, &mut file)?;
 
 ---
 
+## Build clusters and cells
+
+The `nebula-coordinator`, `nebula-agent` and `nebula` programs make a cluster
+that runs build jobs: three or five coordinators that agree through Raft, and an
+agent on every machine that does work. `deploy/cluster/` holds its test.
+
+A small cluster is one such group. A very large one is divided into cells, each
+a group with its own agents, plus a root group that records the cells and which
+cell has each build:
+
+```sh
+# The root, on three machines.
+nebula-coordinator --root-group --id 1 --peers 1=r1:7440,2=r2:7440,3=r3:7440 --data-dir root
+# A cell. Its agents are given its coordinators, as in a small cluster.
+nebula-coordinator --cell east --root r1:7440,r2:7440,r3:7440 \
+    --id 1 --peers 1=e1:7440,2=e2:7440,3=e3:7440 --data-dir east
+```
+
+- All groups use the same keys, and the agents of every cell must be able to
+  reach each other, since blobs are fetched across cells by address.
+- Clients and `nebula-rustc` may be given the root's addresses, a cell's, or
+  both. The root places a new build on the least loaded cell that can run it,
+  and any coordinator sends a request on to the cell that has the build.
+- The plugin set and settings are the root's. A change sent to a cell goes to
+  the root, which answers once every cell that is up has taken it (or after five
+  seconds). A cell that cannot reach the root keeps the set it has until it can.
+  A group that had its own plugin set loses it when it becomes a cell, so add
+  the plugins after.
+- A cell with more than two waiting jobs for each lane lends some to another
+  cell. The build stays where it was.
+- A cell that is silent for `--cell-down-after-ms` (15 seconds) is declared
+  down. Its builds are reported as unavailable; sending one again, with the same
+  build id, places it on another cell. Other cells are not affected. Without a
+  quorum of the root, cells finish what they have and no new build is placed.
+
+---
+
 ## GPU requirements
 
 Nebula uses the same wgpu fork as the Helio renderer. The baking context can either create its own headless wgpu device (for offline tools) **or** share the renderer's existing `(Device, Queue)` pair (for in-editor baking with no device duplication).

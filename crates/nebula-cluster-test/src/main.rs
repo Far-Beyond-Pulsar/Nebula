@@ -6,6 +6,7 @@
 //! `NEBULA_TEST_BUILDS` how many builds run under it.
 
 mod cache;
+mod cells;
 mod cluster;
 mod docker;
 mod rustc;
@@ -29,9 +30,14 @@ fn list(name: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// The key the test signs plugins with.
+fn signing() -> Result<sign::Private> {
+    let secret: Key = std::env::var("NEBULA_PLUGIN_SIGN_SECRET")?.parse()?;
+    Ok(sign::Private::new(&secret))
+}
+
 async fn open() -> Result<Cluster> {
     let keys = Keys::from_env()?;
-    let secret: Key = std::env::var("NEBULA_PLUGIN_SIGN_SECRET")?.parse()?;
     let addrs = list("NEBULA_COORDINATORS")?;
     let docker = docker::Docker::open().await?;
     let client = Client::connect_with(addrs.clone(), &keys, Duration::from_secs(60)).await?;
@@ -42,7 +48,7 @@ async fn open() -> Result<Cluster> {
         client,
         addrs,
         keys,
-        signing: sign::Private::new(&secret),
+        signing: signing()?,
     })
 }
 
@@ -75,6 +81,10 @@ async fn run() -> Result<bool> {
         }
         // Only with compose.cache.yaml is there a cache to test.
         if name == "cache" && std::env::var_os("NEBULA_TEST_CACHE_IP").is_none() {
+            continue;
+        }
+        // And only with compose.cells.yaml a large cluster.
+        if name == "cells" && std::env::var_os("NEBULA_TEST_CELLS_ROOT").is_none() {
             continue;
         }
         println!("\n=== {name}: {what}");

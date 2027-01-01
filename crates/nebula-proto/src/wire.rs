@@ -8,6 +8,13 @@
 //! (at most [`HOLD_MS`]). An agent also listens, only for blob requests.
 //!
 //! Which key a connection was made with says what it may send (see [`Role`]).
+//!
+//! A large cluster is divided into cells, each a group of coordinators with its
+//! own agents, and a root group that records which cell owns which build. All
+//! of them share the keys. A coordinator that does not own the build a request
+//! is about answers [`Response::NotLeader`] with the address of the one that
+//! does, so a sender needs no other way to find it. What the groups say to each
+//! other travels in [`Request::Peer`].
 
 use serde::{Deserialize, Serialize};
 
@@ -17,11 +24,14 @@ use crate::{
 };
 
 /// Changes whenever a message does. Both ends must match.
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
 /// The longest a leader holds a heartbeat or event request before answering.
 pub const HOLD_MS: u64 = 500;
 /// The most blob bytes one message carries.
 pub const BLOB_CHUNK: usize = 1 << 20;
+/// Starts the [`Response::Error`] about a build whose cell is down. Sending the
+/// same build again places it on another cell.
+pub const UNAVAILABLE: &str = "unavailable: ";
 
 /// Who a connection is, decided by the key it was made with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +271,27 @@ pub struct BuildSummary {
     pub failed: u32,
 }
 
+/// One cell of a large cluster, as its leader last told the root.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CellStatus {
+    pub name: String,
+    /// The address of the coordinator that led it.
+    pub leader: String,
+    pub coordinators: Vec<String>,
+    /// False once the root has declared it down.
+    pub alive: bool,
+    pub agents: u32,
+    /// The jobs its agents can run at once.
+    pub lanes: u32,
+    pub running: u32,
+    /// Jobs that could run now if there were a lane for them.
+    pub waiting: u64,
+    /// Unfinished builds it owns.
+    pub builds: u32,
+    /// The plugin set it is on.
+    pub set: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterStatus {
     /// The cell this cluster is, if it is one of several.
@@ -274,6 +305,9 @@ pub struct ClusterStatus {
     /// Newest first, unfinished before finished.
     pub builds: Vec<BuildSummary>,
     pub waiting_jobs: u64,
+    /// Every cell, when there is a root; empty otherwise. The root itself
+    /// lists no agents and no builds.
+    pub cells: Vec<CellStatus>,
 }
 
 /// A change to the plugin set, which gets a new number.
@@ -334,8 +368,8 @@ pub enum Request {
         offset: u64,
     },
 
-    // Coordinators only: consensus and the batched copy of events, encoded by
-    // the coordinator.
+    // Coordinators only: consensus, the batched copy of events, and what the
+    // cells and the root say to each other, encoded by the coordinator.
     Peer(Vec<u8>),
 }
 

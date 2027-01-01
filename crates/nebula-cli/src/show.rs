@@ -54,6 +54,32 @@ pub fn cluster(status: &ClusterStatus) -> String {
         },
         status.waiting_jobs,
     );
+    if !status.cells.is_empty() {
+        let cells: Vec<_> = status
+            .cells
+            .iter()
+            .map(|c| {
+                [
+                    c.name.clone(),
+                    c.leader.clone(),
+                    if c.alive { "up" } else { "down" }.into(),
+                    c.agents.to_string(),
+                    c.lanes.to_string(),
+                    c.running.to_string(),
+                    c.waiting.to_string(),
+                    c.builds.to_string(),
+                    c.set.to_string(),
+                ]
+            })
+            .collect();
+        out.push('\n');
+        out.push_str(&table(
+            [
+                "CELL", "LEADER", "STATE", "AGENTS", "LANES", "RUNNING", "WAITING", "BUILDS", "SET",
+            ],
+            &cells,
+        ));
+    }
     let coordinators: Vec<_> = status
         .coordinators
         .iter()

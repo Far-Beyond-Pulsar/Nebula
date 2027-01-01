@@ -5,14 +5,17 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::Bound;
 
 use nebula_proto::wire::{
     AgentInfo, AgentStatus, CheckAnswer, Heartbeat, JobResult, Lease, Location, Orders,
     RefusedPlugin, Requirements, Running, Verdict,
 };
 use nebula_proto::{
-    BlobId, BuildId, BuilderInfo, BuilderRef, JobId, LaneKind, Outcome, PluginEntry, PluginSet,
+    BlobId, BuildId, BuilderInfo, BuilderRef, JobId, JobSpec, LaneKind, Outcome, PluginEntry,
+    PluginSet,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::state::{result_key, Build, Lost, Report, State};
 
@@ -113,6 +116,14 @@ pub struct Started {
     pub machine: String,
     pub lane: LaneKind,
     pub index: u32,
+}
+
+/// How busy the machines are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Load {
+    pub agents: u32,
+    pub lanes: u32,
+    pub running: u32,
 }
 
 /// What one pass of the scheduler decided.
@@ -254,12 +265,26 @@ struct Class {
 }
 
 /// A piece of work to answer [`Scheduler::check`] about.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Need {
     pub builder: Option<BuilderRef>,
     /// `None` when the lane is the builder's.
     pub lane: Option<LaneKind>,
     pub requirements: Requirements,
+}
+
+impl Need {
+    /// What `job` with these requirements needs.
+    pub fn of(job: &JobSpec, requirements: Option<&Requirements>) -> Self {
+        Self {
+            builder: Some(BuilderRef {
+                id: job.kind.clone(),
+                version: job.version,
+            }),
+            lane: Some(job.lane),
+            requirements: requirements.cloned().unwrap_or_default(),
+        }
+    }
 }
 
 pub struct Scheduler {
@@ -284,8 +309,11 @@ pub struct Scheduler {
     /// `None` once its job was given out to be run again.
     gone: HashMap<(Key, BlobId), Option<u64>>,
     chains: HashMap<BuildId, Vec<u64>>,
-    copied: HashMap<(BlobId, String), u64>,
+    /// Copies on their way, by blob and then machine.
+    copied: BTreeMap<(BlobId, String), u64>,
     next_copy: u64,
+    /// Where machines of other cells have blobs, by address.
+    external: HashMap<BlobId, Vec<String>>,
 }
 
 impl Scheduler {
@@ -307,8 +335,9 @@ impl Scheduler {
             refusing: HashMap::new(),
             gone: HashMap::new(),
             chains: HashMap::new(),
-            copied: HashMap::new(),
+            copied: BTreeMap::new(),
             next_copy: now,
+            external: HashMap::new(),
         }
     }
 
@@ -543,6 +572,9 @@ impl Scheduler {
                 continue;
             };
             let heard = |blob: &BlobId| {
+                if self.external.contains_key(blob) {
+                    return true;
+                }
                 self.holders.get(blob).is_some_and(|names| {
                     names.iter().any(|n| {
                         self.agents
@@ -551,7 +583,7 @@ impl Scheduler {
                     })
                 })
             };
-            if suspect.reads.iter().any(|b| !self.holders.contains_key(b)) {
+            if suspect.reads.iter().any(|&b| !self.available(b)) {
                 self.suspects.remove(&key);
                 self.requeue(key);
             } else if suspect.reads.iter().all(heard)
@@ -576,7 +608,7 @@ impl Scheduler {
                 let Some(output) = done.as_ref().and_then(|d| d.output) else {
                     continue;
                 };
-                if self.holders.contains_key(&output) {
+                if self.available(output) {
                     continue;
                 }
                 let key = (id, JobId(i as u32));
@@ -739,6 +771,9 @@ impl Scheduler {
         self.refusing.retain(|k, _| open(k));
         self.chains
             .retain(|id, _| state.builds.get(id).is_some_and(|b| b.finished.is_none()));
+        // A copy here makes the word of another cell needless.
+        let holders = &self.holders;
+        self.external.retain(|blob, _| !holders.contains_key(blob));
     }
 
     /// Give out what can be given out.
@@ -766,6 +801,11 @@ impl Scheduler {
 
     fn ready_jobs<'s>(&mut self, state: &'s State) -> Vec<(Key, &'s Build)> {
         let mut jobs = Vec::new();
+        let lent: HashSet<Key> = state
+            .loans
+            .values()
+            .flat_map(|loan| loan.jobs.iter().map(|&job| (loan.build, job)))
+            .collect();
         for (&id, build) in state.open_builds() {
             let Some(work) = &build.work else { continue };
             let chain = self
@@ -782,8 +822,11 @@ impl Scheduler {
                     })
                     && !self.leases.contains_key(&key)
                     && !self.proposed.contains(&key)
+                    && !lent.contains(&key)
                 {
-                    jobs.push(((Reverse(chain[i]), build.order, i), key, build));
+                    // The cell's own builds go before what it runs for others.
+                    let order = (build.lent, Reverse(chain[i]), build.order, i);
+                    jobs.push((order, key, build));
                 }
             }
         }
@@ -866,7 +909,7 @@ impl Scheduler {
                 let cached = state
                     .results
                     .get(&result_key(&builder, input, &needed))
-                    .filter(|c| self.holders.contains_key(&c.output));
+                    .filter(|c| self.available(c.output));
                 if let Some(cached) = cached {
                     self.proposed.insert(key);
                     tick.finish.push(Report {
@@ -887,7 +930,7 @@ impl Scheduler {
                 continue;
             }
             // Only an input a client uploaded cannot be made again.
-            if !self.holders.contains_key(&input) {
+            if !self.available(input) {
                 if !self.agents.is_empty() {
                     let since = *self.missing.entry(key).or_insert(now);
                     if now.saturating_sub(since) > self.config.blob_wait_ms {
@@ -897,7 +940,7 @@ impl Scheduler {
                 continue;
             }
             self.missing.remove(&key);
-            if needed.iter().any(|b| !self.holders.contains_key(b)) {
+            if needed.iter().any(|&b| !self.available(b)) {
                 continue;
             }
             let blobs = std::iter::once(input).chain(needed.iter().copied());
@@ -1084,26 +1127,50 @@ impl Scheduler {
             .collect()
     }
 
-    fn sources(&self, blob: BlobId) -> Vec<String> {
+    /// The addresses of this cell's machines that have `blob`.
+    fn held_at(&self, blob: BlobId) -> Vec<String> {
         let holders = self.holders.get(&blob).into_iter().flatten();
         self.addresses(holders.take(8).map(String::as_str))
     }
 
+    /// Where an agent can fetch `blob` from, in this cell or another.
+    fn sources(&self, blob: BlobId) -> Vec<String> {
+        let held = self.held_at(blob);
+        match self.external.get(&blob) {
+            Some(elsewhere) if held.is_empty() => elsewhere.clone(),
+            _ => held,
+        }
+    }
+
+    /// Whether some machine can be asked for `blob`.
+    fn available(&self, blob: BlobId) -> bool {
+        self.holders.contains_key(&blob) || self.external.contains_key(&blob)
+    }
+
+    /// Where this cell's machines have those of `blobs` that they have. It
+    /// does not work out where blobs belong, which takes long for many.
+    pub fn held(&self, blobs: &[BlobId]) -> Vec<(BlobId, Vec<String>)> {
+        blobs
+            .iter()
+            .filter(|b| self.holders.contains_key(b))
+            .map(|&blob| (blob, self.held_at(blob)))
+            .collect()
+    }
+
+    /// What this cell's machines hold of `blobs`, and where they belong.
     pub fn locate(&self, blobs: &[BlobId]) -> Vec<Location> {
         blobs
             .iter()
             .map(|&blob| Location {
                 blob,
-                holders: self.sources(blob),
+                holders: self.held_at(blob),
                 belongs: self.addresses(self.placed(blob, REPLICAS, |_| false)),
             })
             .collect()
     }
 
-    /// Order copies of what is needed and on too few machines.
-    fn order_copies(&mut self, now: u64, state: &State) {
-        self.copied
-            .retain(|_, at| now.saturating_sub(*at) < COPY_RETRY_MS);
+    /// What unfinished builds and the plugin sets read.
+    fn needed_blobs(state: &State) -> BTreeSet<BlobId> {
         let mut needed = BTreeSet::new();
         for (_, build) in state.open_builds() {
             let Some(work) = &build.work else { continue };
@@ -1113,27 +1180,89 @@ impl Scheduler {
                     Some(done) => done.output.is_some_and(|o| needed.insert(o)),
                 };
             }
+            needed.extend(work.outside.iter().flatten());
         }
-        needed.extend(state.results.values().map(|c| c.output));
         for set in state.retained_sets() {
             let files = state.plugins(set).iter().flat_map(|p| &p.files);
             needed.extend(files.map(|f| f.blob));
         }
+        needed
+    }
+
+    /// The needed blobs no machine of this cell has, which another cell may.
+    /// What was learned of blobs that are not needed any more is forgotten.
+    pub fn wanted(&mut self, state: &State) -> Vec<BlobId> {
+        let mut wanted = Self::needed_blobs(state);
+        self.external.retain(|blob, _| wanted.contains(blob));
+        wanted.retain(|blob| !self.holders.contains_key(blob));
+        wanted.into_iter().collect()
+    }
+
+    /// Take what other cells answered about `asked`. While one of them did not
+    /// answer, what was known is kept.
+    pub fn set_external(
+        &mut self,
+        asked: &[BlobId],
+        mut found: HashMap<BlobId, Vec<String>>,
+        all_answered: bool,
+    ) {
+        for &blob in asked {
+            match found.remove(&blob).filter(|f| !f.is_empty()) {
+                Some(addresses) => {
+                    self.external.insert(blob, addresses);
+                }
+                None if all_answered => {
+                    self.external.remove(&blob);
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub fn load(&self) -> Load {
+        let lanes = |a: &Agent| a.info.cpu_lanes + a.info.gpus.len() as u32;
+        Load {
+            agents: self.agents.len() as u32,
+            lanes: self.agents.values().map(lanes).sum(),
+            running: self.leases.len() as u32,
+        }
+    }
+
+    /// The jobs that could run but have no lane, the least urgent last.
+    pub fn backlog(&mut self, state: &State) -> Vec<(BuildId, JobId)> {
+        let jobs = self.ready_jobs(state);
+        jobs.into_iter().map(|(key, _)| key).collect()
+    }
+
+    /// Order copies of what is needed and on too few machines.
+    fn order_copies(&mut self, now: u64, state: &State) {
+        self.copied
+            .retain(|_, at| now.saturating_sub(*at) < COPY_RETRY_MS);
+        let mut needed = Self::needed_blobs(state);
+        needed.extend(state.results.values().map(|c| c.output));
         let mut orders = Vec::new();
         for blob in needed {
             if orders.len() >= COPIES_PER_PASS {
                 break;
             }
-            let Some(holders) = self.holders.get(&blob) else {
+            if !self.available(blob) {
                 continue;
-            };
-            let on_the_way = self.copied.keys().filter(|(b, _)| *b == blob).count();
-            let have = holders.len() + on_the_way;
+            }
+            let none = BTreeSet::new();
+            let holders = self.holders.get(&blob).unwrap_or(&none);
+            let from = (Bound::Included((blob, String::new())), Bound::Unbounded);
+            let on_the_way: Vec<&str> = self
+                .copied
+                .range(from)
+                .take_while(|((b, _), _)| *b == blob)
+                .map(|((_, name), _)| name.as_str())
+                .collect();
+            let have = holders.len() + on_the_way.len();
             if have >= REPLICAS {
                 continue;
             }
             let targets = self.placed(blob, REPLICAS - have, |name| {
-                holders.contains(name) || self.copied.contains_key(&(blob, name.to_string()))
+                holders.contains(name) || on_the_way.contains(&name)
             });
             for to in targets {
                 orders.push((to.to_string(), blob, self.sources(blob)));

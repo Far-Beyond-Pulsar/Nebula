@@ -12,8 +12,9 @@ use tokio::task::JoinSet;
 use crate::{Client, Error};
 
 /// How often a download asks again where a blob is, when nobody it was told of
-/// could give it.
-const DOWNLOAD_ROUNDS: u32 = 3;
+/// could give it. The waits double, about three seconds in all: a new leader
+/// does not know who holds what until the agents have registered with it.
+const DOWNLOAD_ROUNDS: u32 = 5;
 
 fn failed(blob: BlobId, reason: impl Into<String>) -> Error {
     Error::Blob {
@@ -153,7 +154,7 @@ impl Client {
         let mut failure = failed(blob, "no agent holds it");
         for round in 0..DOWNLOAD_ROUNDS {
             if round > 0 {
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                tokio::time::sleep(Duration::from_millis(100 << round)).await;
             }
             let location = self.location(blob).await?;
             // A blob that was just uploaded is on the agents it belongs on

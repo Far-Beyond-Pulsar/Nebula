@@ -9,9 +9,9 @@ use nebula_client::proto::{BuilderRef, Outcome, Settings};
 use nebula_net::{sign, Key};
 
 use crate::cluster::{ensure, Build, Cluster, Job, STUCK};
-use crate::{cache, rustc, Result};
+use crate::{cache, cells, rustc, Result};
 
-pub const NAMES: [(&str, &str); 17] = [
+pub const NAMES: [(&str, &str); 18] = [
     ("baseline", "builds run on several agents and their GPUs"),
     (
         "kill-leader",
@@ -77,6 +77,10 @@ pub const NAMES: [(&str, &str); 17] = [
         "cache",
         "the shared cache answers after one of its primaries dies",
     ),
+    (
+        "cells",
+        "a large cluster places, borrows and outlives a whole cell",
+    ),
 ];
 
 pub async fn run(name: &str, c: &Cluster) -> Result<()> {
@@ -98,6 +102,7 @@ pub async fn run(name: &str, c: &Cluster) -> Result<()> {
         "random-killer" => random_killer(c).await,
         "rustc" => rustc::run(c).await,
         "cache" => cache::run(c).await,
+        "cells" => cells::run(c, &std::env::var("NEBULA_TEST_CELLS_ROOT")?).await,
         _ => Err(format!("there is no scenario {name}").into()),
     }
 }

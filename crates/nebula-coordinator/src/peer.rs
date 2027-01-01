@@ -20,6 +20,7 @@ use openraft::raft::{
 use openraft::BasicNode;
 use serde::{Deserialize, Serialize};
 
+use crate::cells::{CellReply, CellRequest};
 use crate::codec::{decode, encode};
 use crate::events::BuildEvents;
 use crate::raft::Types;
@@ -40,6 +41,8 @@ pub enum PeerRequest {
         boot: Option<u64>,
         builds: Vec<BuildEvents>,
     },
+    /// What a cell and the root, or two cells, say to each other.
+    Cell(CellRequest),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,6 +55,7 @@ pub enum PeerReply {
         boot: u64,
         taken: bool,
     },
+    Cell(CellReply),
 }
 
 /// A connection to one other coordinator, made when needed.

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use nebula_coordinator::sched::SchedConfig;
-use nebula_coordinator::{Config, Coordinator};
+use nebula_coordinator::{Config, Coordinator, Place};
 use nebula_net::Keys;
 use tokio::net::TcpListener;
 
@@ -29,6 +29,20 @@ struct Args {
     /// The name of the cell this cluster is, if it is one of several.
     #[arg(long, env = "NEBULA_CELL")]
     cell: Option<String>,
+    /// The root coordinators of a large cluster, separated by commas. This
+    /// group is then the cell named by --cell.
+    #[arg(long, env = "NEBULA_ROOT", value_delimiter = ',', requires = "cell")]
+    root: Vec<String>,
+    /// Run the root group of a large cluster, which records the cells and which
+    /// has each build, and schedules nothing.
+    #[arg(long, env = "NEBULA_ROOT_GROUP", conflicts_with_all = ["root", "cell"])]
+    root_group: bool,
+    /// How often a cell reports to the root.
+    #[arg(long, env = "NEBULA_REPORT_MS", default_value_t = 500)]
+    report_ms: u64,
+    /// The root declares a cell down when it has been silent this long.
+    #[arg(long, env = "NEBULA_CELL_DOWN_AFTER_MS", default_value_t = 15_000)]
+    cell_down_after_ms: u64,
     #[arg(long, env = "NEBULA_HEARTBEAT_MS", default_value_t = 200)]
     heartbeat_ms: u64,
     #[arg(long, env = "NEBULA_ELECTION_MIN_MS", default_value_t = 1000)]
@@ -74,6 +88,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let keys = Keys::from_env()?;
     let mut config = Config::new(args.id, peers, args.data_dir, keys);
     config.cell = args.cell;
+    config.place = match args.root {
+        _ if args.root_group => Place::Root,
+        root if root.is_empty() => Place::Alone,
+        root => Place::Cell(root),
+    };
+    config.report_ms = args.report_ms;
+    config.down_after_ms = args.cell_down_after_ms;
     config.heartbeat_ms = args.heartbeat_ms;
     config.election_min_ms = args.election_min_ms;
     config.election_max_ms = args.election_max_ms;

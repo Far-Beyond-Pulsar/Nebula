@@ -28,8 +28,8 @@ all of them at the end. When a scenario fails, it also prints the last lines
 that each coordinator and agent logged.
 
 To run only some scenarios, name them, or parts of their names:
-`run.sh partition rustc`. To add the shared cache, give `--cache` first:
-`run.sh --cache`.
+`run.sh partition rustc`. To add the shared cache, give `--cache` first, and to
+add a large cluster of cells, `--cells`: `run.sh --cache --cells`.
 
 The scripts are wrappers around Compose. The test can also be run with
 `docker compose -f deploy/cluster/compose.yaml run --build --rm test`,
@@ -63,6 +63,7 @@ known. Containers have no graphics card, so each agent offers a pretend one
 | `random-killer` | Forty builds run at once while machines are killed or cut off at random. |
 | `rustc` | A Rust project of nine libraries and a program is compiled with `cargo` and `nebula-rustc` while agents are killed. The program prints the right number, and all nine libraries were compiled on the cluster. |
 | `cache` | Only with `--cache`. sccache stores in the Garnet cluster of `deploy/cache`; a primary is killed, a replica takes its place, and no entry is lost. |
+| `cells` | Only with `--cells`, which adds `compose.cells.yaml`: a root of three coordinators, a cell of three and a cell of one, with two agents each. Builds are placed on both cells. One too big for its cell borrows lanes from the other while its leader is killed. Then a whole cell is killed: its build is reported as unavailable, the other cell's is not disturbed, the same build sent again runs on the other cell, and the dead cell joins again. |
 
 The random killer follows a seed, so `NEBULA_TEST_SEED=7` chooses the same
 builds and the same faults again. The timing of a real cluster still differs
@@ -85,6 +86,7 @@ run on a machine with 4 cores and 15 GB, the containers together used about
 |---|---|---|
 | `NEBULA_TEST_COORDINATOR_MEMORY` | `512m` | the limit of each of the three coordinators |
 | `NEBULA_TEST_AGENT_MEMORY` | `3g` | the limit of each of the four agents |
+| `NEBULA_TEST_CELL_AGENT_MEMORY` | `512m` | the limit of each of the four agents of the cells |
 | `NEBULA_TEST_DRIVER_MEMORY` | `4g` | the limit of the test container, where `cargo` runs |
 | `NEBULA_TEST_AGENT_LANES` | `2` | jobs each agent runs at once on the processor |
 | `NEBULA_TEST_SEED` | `1` | what the random killer does |

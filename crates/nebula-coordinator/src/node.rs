@@ -1,13 +1,15 @@
 //! One coordinator: it answers requests, drives the scheduler while it leads,
 //! and copies events to the others.
 
+mod federation;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use nebula_net::{Handler, Keys};
+use nebula_net::{Cluster, Handler, Keys};
 use nebula_proto::wire::{
     AgentInfo, BuildStatus, BuildSummary, CheckAnswer, ClusterStatus, CoordinatorStatus, Heartbeat,
     JobResult, JobState, PluginChange, Request, Response, Role, Submission, Verdict, HOLD_MS,
@@ -21,6 +23,7 @@ use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, Instant};
 
+use crate::cells::{RootView, Welcome};
 use crate::codec::{decode, encode};
 use crate::events::{Cursors, Events};
 use crate::peer::{Network, Peer, PeerReply, PeerRequest};
@@ -44,6 +47,19 @@ const LISTED_BUILDS: usize = 100;
 /// How often the events are copied to the followers.
 const COPY_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Where a coordinator group stands in a large cluster.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    /// The whole cluster.
+    #[default]
+    Alone,
+    /// One cell, named by [`Config::cell`], of the cluster whose root
+    /// coordinators are at these addresses.
+    Cell(Vec<String>),
+    /// The root, which records the cells and which has each build.
+    Root,
+}
+
 /// What one coordinator is started with.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -54,6 +70,11 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// The name of the cell this cluster is, if it is one of several.
     pub cell: Option<String>,
+    pub place: Place,
+    /// How often a cell reports to the root.
+    pub report_ms: u64,
+    /// The root declares a cell down when it has been silent this long.
+    pub down_after_ms: u64,
     /// The cluster key is required.
     pub keys: Keys,
     pub heartbeat_ms: u64,
@@ -71,6 +92,9 @@ impl Config {
             peers,
             data_dir,
             cell: None,
+            place: Place::Alone,
+            report_ms: 500,
+            down_after_ms: 15_000,
             keys,
             heartbeat_ms: 200,
             election_min_ms: 1_000,
@@ -96,6 +120,10 @@ struct Session {
     scheduler: Scheduler,
     /// Rung when an agent has new orders.
     bells: HashMap<String, Arc<Notify>>,
+    /// The cells, in the root.
+    view: RootView,
+    /// Where lent jobs run, in a cell.
+    lent: HashMap<(BuildId, JobId), String>,
 }
 
 impl Session {
@@ -113,6 +141,8 @@ impl Session {
 struct Core {
     session: Option<Session>,
     events: Events,
+    /// What the root last told this cell.
+    welcome: Welcome,
 }
 
 type Proposal = (Vec<Report>, Option<oneshot::Sender<Result<(), Response>>>);
@@ -131,6 +161,13 @@ struct Node {
     alive: Mutex<BTreeMap<u64, Instant>>,
     proposals: mpsc::UnboundedSender<Proposal>,
     reopenings: mpsc::UnboundedSender<Vec<Lost>>,
+    /// Commands nobody waits for.
+    commands: mpsc::UnboundedSender<Command>,
+    /// The root, in a cell.
+    root: Option<Cluster>,
+    /// The connections to cells, by name, with the addresses they were made
+    /// for.
+    links: Mutex<HashMap<String, (Vec<String>, Arc<Cluster>)>>,
     started: Instant,
     boot: u64,
     stopped: AtomicBool,
@@ -191,6 +228,8 @@ impl Node {
                     core.session = Some(Session {
                         scheduler,
                         bells: HashMap::new(),
+                        view: RootView::new(self.now(), self.config.down_after_ms),
+                        lent: HashMap::new(),
                     });
                 }
                 Ok(core)
@@ -256,6 +295,14 @@ impl Node {
         }
     }
 
+    /// Agree on the commands nobody waits for.
+    async fn commander(self: Arc<Self>, mut commands: mpsc::UnboundedReceiver<Command>) {
+        while let Some(command) = commands.recv().await {
+            // What was not agreed on is found to be needed again.
+            let _ = self.propose(command).await;
+        }
+    }
+
     /// One pass of the leader's work.
     fn pass(&self) {
         let Ok(mut core) = self.session() else {
@@ -264,8 +311,15 @@ impl Node {
         };
         let state = self.state();
         let now = self.now();
-        let Core { session, events } = &mut *core;
+        let Core {
+            session, events, ..
+        } = &mut *core;
         let Some(session) = session else { return };
+        if self.config.place == Place::Root {
+            for command in session.view.silent(now, &state) {
+                let _ = self.commands.send(command);
+            }
+        }
         let (tick, changed) = events.record(&mut session.scheduler, &state, now, now_ns());
         if !tick.finish.is_empty() {
             let _ = self.proposals.send((tick.finish, None));
@@ -366,6 +420,13 @@ impl Node {
             PeerRequest::Snapshot(rpc) => {
                 PeerReply::Snapshot(self.raft.install_snapshot(rpc).await)
             }
+            PeerRequest::Cell(request) => {
+                // A refusal goes as it is, so that the sender can follow it.
+                match self.cell_request(request).await {
+                    Ok(reply) => PeerReply::Cell(reply),
+                    Err(refusal) => return refusal,
+                }
+            }
             PeerRequest::Events { term, boot, builds } => {
                 let (current, leader) = {
                     let metrics = self.raft.metrics();
@@ -419,14 +480,7 @@ impl Node {
         }
         let mut needs: Vec<Need> = Vec::new();
         for (i, job) in jobs.iter().enumerate() {
-            let need = Need {
-                builder: Some(BuilderRef {
-                    id: job.kind.clone(),
-                    version: job.version,
-                }),
-                lane: Some(job.lane),
-                requirements: submission.requirements.get(i).cloned().unwrap_or_default(),
-            };
+            let need = Need::of(job, submission.requirements.get(i));
             // Builds repeat the same few needs.
             if !needs.contains(&need) {
                 if needs.len() >= 1_000 {
@@ -434,6 +488,9 @@ impl Node {
                 }
                 needs.push(need);
             }
+        }
+        if let Some(answer) = self.place(submission.build, &needs, n as u64).await? {
+            return Ok(answer);
         }
         loop {
             drop(self.session()?);
@@ -448,6 +505,7 @@ impl Node {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
+                self.release(submission.build).await;
                 return Ok(Response::Refused(answer));
             }
             let command = Command::Submit {
@@ -463,7 +521,7 @@ impl Node {
         }
     }
 
-    fn check_build(
+    async fn check_build(
         &self,
         builders: Vec<BuilderRef>,
         requirements: Vec<nebula_proto::wire::Requirements>,
@@ -489,7 +547,7 @@ impl Node {
             }));
         }
         needs.truncate(1_000);
-        Ok(Response::Checked(self.check(&needs)?.0))
+        self.check_anywhere(needs).await
     }
 
     async fn events(&self, build: BuildId, after: u64) -> Result<Response, Response> {
@@ -540,7 +598,11 @@ impl Node {
                 None => core
                     .session
                     .as_ref()
-                    .and_then(|s| s.scheduler.runner(id, JobId(i as u32)))
+                    .and_then(|s| {
+                        let job = JobId(i as u32);
+                        let lent = || s.lent.get(&(id, job)).map(String::as_str);
+                        s.scheduler.runner(id, job).or_else(lent)
+                    })
                     .map_or(JobState::Waiting, |machine| JobState::Running {
                         machine: machine.to_string(),
                     }),
@@ -581,7 +643,12 @@ impl Node {
             .collect();
         let mut builds: Vec<_> = state.builds.iter().collect();
         builds.sort_by_key(|(_, b)| (b.finished.is_some(), std::cmp::Reverse(b.order)));
-        let waiting_jobs = state
+        let cells = if self.config.place == Place::Root {
+            session.view.cells(&state)
+        } else {
+            core.welcome.cells.clone()
+        };
+        let mut waiting_jobs: u64 = state
             .open_builds()
             .map(|(&id, b)| {
                 (0..b.jobs.len())
@@ -592,6 +659,9 @@ impl Node {
                     .count() as u64
             })
             .sum();
+        if self.config.place == Place::Root {
+            waiting_jobs = cells.iter().filter(|c| c.alive).map(|c| c.waiting).sum();
+        }
         let builds = builds
             .into_iter()
             .take(LISTED_BUILDS)
@@ -614,10 +684,14 @@ impl Node {
             settings: state.settings.clone(),
             builds,
             waiting_jobs,
+            cells,
         })))
     }
 
     fn register(&self, info: AgentInfo) -> Result<Response, Response> {
+        if self.config.place == Place::Root {
+            return Err(Response::Error("agents join a cell, not the root".into()));
+        }
         let mut core = self.session()?;
         let now = self.now();
         let state = self.state();
@@ -636,7 +710,9 @@ impl Node {
         let mut core = self.session()?;
         let now = self.now();
         let state = self.state();
-        let Core { session, events } = &mut *core;
+        let Core {
+            session, events, ..
+        } = &mut *core;
         let Some(session) = session else {
             return Err(Response::NotLeader(None));
         };
@@ -731,11 +807,23 @@ impl Node {
 
     async fn change(&self, command: Command) -> Result<Response, Response> {
         drop(self.session()?);
-        let settings = matches!(command, Command::SetSettings(_));
+        // The root's set and settings are those of every cell.
         let cancel = matches!(command, Command::Cancel(_));
+        if !cancel && matches!(self.config.place, Place::Cell(_)) {
+            return Err(self.to_root());
+        }
+        let settings = matches!(command, Command::SetSettings(_));
         match self.propose(command).await? {
-            Applied::Changed { set } => Ok(Response::Changed { set }),
-            Applied::Done if settings || cancel => Ok(Response::Ok),
+            Applied::Changed { set } => {
+                self.cells_follow(set).await;
+                Ok(Response::Changed { set })
+            }
+            Applied::Done if settings => {
+                let set = self.state().current;
+                self.cells_follow(set).await;
+                Ok(Response::Ok)
+            }
+            Applied::Done if cancel => Ok(Response::Ok),
             Applied::Error(error) => Err(Response::Error(error)),
             _ => Err(Response::Error("unexpected result".into())),
         }
@@ -745,9 +833,18 @@ impl Node {
         match request {
             Request::Peer(bytes) => Ok(self.peer_request(&bytes).await),
             Request::Submit(submission) => self.submit(submission).await,
-            Request::Cancel(build) => self.change(Command::Cancel(build)).await,
-            Request::Events { build, after } => self.events(build, after).await,
-            Request::Status(build) => self.status(build),
+            Request::Cancel(build) => {
+                self.route(build).await?;
+                self.change(Command::Cancel(build)).await
+            }
+            Request::Events { build, after } => {
+                self.route(build).await?;
+                self.events(build, after).await
+            }
+            Request::Status(build) => {
+                self.route(build).await?;
+                self.status(build)
+            }
             Request::Plugins => {
                 drop(self.session()?);
                 let state = self.state();
@@ -756,16 +853,8 @@ impl Node {
             Request::CheckBuild {
                 builders,
                 requirements,
-            } => self.check_build(builders, requirements),
-            Request::Locate(blobs) => {
-                let core = self.session()?;
-                let located = core
-                    .session
-                    .as_ref()
-                    .map(|s| s.scheduler.locate(&blobs))
-                    .ok_or(Response::NotLeader(None))?;
-                Ok(Response::Located(located))
-            }
+            } => self.check_build(builders, requirements).await,
+            Request::Locate(blobs) => Ok(Response::Located(self.locate(blobs).await?)),
             Request::Cluster => self.cluster(),
             Request::ChangePlugins(change) => {
                 let large = matches!(&change, PluginChange::Put(entry)
@@ -809,6 +898,15 @@ impl Coordinator {
         }
         let Some(key) = config.keys.cluster.clone() else {
             return Err(StartError::Config("the cluster key is missing".into()));
+        };
+        let root = match &config.place {
+            Place::Cell(root) if root.is_empty() || config.cell.is_none() => {
+                return Err(StartError::Config(
+                    "a cell needs a name and the root's addresses".into(),
+                ));
+            }
+            Place::Cell(root) => Some(Cluster::new(root.clone(), Role::Peer, key.clone())),
+            Place::Alone | Place::Root => None,
         };
         let raft_config = openraft::Config {
             cluster_name: "nebula".into(),
@@ -858,6 +956,7 @@ impl Coordinator {
         tracing::info!(id = config.id, protocol = PROTOCOL, "coordinator started");
         let (proposals, proposed) = mpsc::unbounded_channel();
         let (reopenings, reopened) = mpsc::unbounded_channel();
+        let (commands, commanded) = mpsc::unbounded_channel();
         let keys = config.keys.clone();
         let node = Arc::new(Node {
             config,
@@ -867,12 +966,16 @@ impl Coordinator {
             core: Mutex::new(Core {
                 session: None,
                 events: Events::default(),
+                welcome: Welcome::default(),
             }),
             wake: Notify::new(),
             changed: watch::Sender::new(0),
             alive: Mutex::default(),
             proposals,
             reopenings,
+            commands,
+            root,
+            links: Mutex::default(),
             started: Instant::now(),
             boot: BuildId::new().0.as_u64_pair().0,
             stopped: AtomicBool::new(false),
@@ -882,6 +985,11 @@ impl Coordinator {
         tasks.spawn(node.clone().lead());
         tasks.spawn(node.clone().proposer(proposed));
         tasks.spawn(node.clone().reopener(reopened));
+        tasks.spawn(node.clone().commander(commanded));
+        if node.root.is_some() {
+            tasks.spawn(node.clone().report());
+            tasks.spawn(node.clone().borrow());
+        }
         for (&id, addr) in &node.config.peers {
             if id != node.config.id {
                 tasks.spawn(node.clone().copy_to(id, addr.clone()));

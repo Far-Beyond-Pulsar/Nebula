@@ -2,7 +2,6 @@ use std::fmt;
 use std::str::FromStr;
 
 use nebula_proto::wire::Role;
-use rand::RngCore;
 
 /// A 32-byte shared key, written as 64 hexadecimal digits.
 #[derive(Clone, PartialEq, Eq)]
@@ -11,7 +10,7 @@ pub struct Key(pub(crate) [u8; 32]);
 impl Key {
     pub fn generate() -> Self {
         let mut key = [0; 32];
-        rand::rng().fill_bytes(&mut key);
+        rand::fill(&mut key[..]);
         Self(key)
     }
 

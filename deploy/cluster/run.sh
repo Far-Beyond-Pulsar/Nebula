@@ -1,14 +1,18 @@
 #!/bin/sh
 # Build the cluster, run the test against it, remove it. Exits with the test's
-# status. Words given are the scenarios to run; none runs all. --cache as the
-# first word adds the shared cache.
+# status. Words given are the scenarios to run; none runs all. --cache before
+# them adds the shared cache, --cells a large cluster of two cells and a root.
 set -u
 cd "$(dirname "$0")" || exit 2
 files="-f compose.yaml"
-if [ "${1:-}" = "--cache" ]; then
+while true; do
+    case "${1:-}" in
+        --cache) files="$files -f compose.cache.yaml" ;;
+        --cells) files="$files -f compose.cells.yaml" ;;
+        *) break ;;
+    esac
     shift
-    files="$files -f compose.cache.yaml"
-fi
+done
 if [ $# -gt 0 ]; then
     NEBULA_TEST_ONLY=$(echo "$*" | tr ' ' ',')
     export NEBULA_TEST_ONLY
