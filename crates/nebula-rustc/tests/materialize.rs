@@ -73,6 +73,11 @@ fn run_elsewhere(project: &Project, gathered: &Gathered) -> Result<Answer, Strin
     let input = project.root.join("agent/input");
     std::fs::write(&input, encode(&gathered.manifest).unwrap()).unwrap();
     let output = project.root.join("agent/output");
+    let originals: Vec<(&PathBuf, Vec<u8>)> = gathered
+        .blobs
+        .values()
+        .map(|path| (path, std::fs::read(path).unwrap()))
+        .collect();
     // Nothing of the project may be read from where it was.
     let moves = [("ws", "hidden"), ("deps", "hidden-deps")];
     for (from, to) in moves {
@@ -84,6 +89,14 @@ fn run_elsewhere(project: &Project, gathered: &Gathered) -> Result<Answer, Strin
     });
     for (from, to) in moves {
         std::fs::rename(project.root.join(to), project.root.join(from)).unwrap();
+    }
+    // Neither the agent's store nor the caller's files were written to.
+    for (path, bytes) in originals {
+        assert_eq!(std::fs::read(path).unwrap(), bytes, "{}", path.display());
+    }
+    for blob in gathered.blobs.keys() {
+        let held = std::fs::read(store.join(blob.to_string())).unwrap();
+        assert_eq!(BlobId::of(&held), *blob, "a blob in the store changed");
     }
     ran?;
     Ok(decode(&std::fs::read(output).unwrap()).unwrap())
@@ -284,6 +297,31 @@ fn a_path_a_crate_keeps_is_the_callers() {
     let said = PathBuf::from(String::from_utf8(said).unwrap());
     // Repeated separators name the same folder.
     assert_eq!(said.canonicalize().unwrap(), p.root.join("ws/top"));
+}
+
+#[test]
+fn a_library_named_by_two_paths_and_a_rebuild_change_no_original() {
+    let (p, mut args, env) = project("twice", "");
+    // As cargo writes some paths: through a folder and back.
+    for arg in &mut args {
+        if arg.starts_with("dep=") {
+            *arg = format!("dep={}/../deps/libdep-d1.rmeta", p.path("ws"));
+        }
+    }
+    let gathered = gathered(&p, &args, &env);
+    for _ in 0..3 {
+        // The second and third are rebuilds over what the first wrote.
+        let answer = run_elsewhere(&p, &gathered).unwrap();
+        assert_eq!(
+            answer.code,
+            0,
+            "{}",
+            String::from_utf8_lossy(&answer.stderr)
+        );
+        for file in &answer.files {
+            std::fs::write(&file.path, &file.bytes).unwrap();
+        }
+    }
 }
 
 #[test]

@@ -944,7 +944,11 @@ impl Coordinator {
         let dir = config.data_dir.join("raft");
         let (machine, log) = {
             let state = state.clone();
-            blocking(move || Ok((StateMachine::open(&dir, state)?, LogStore::open(&dir)?))).await?
+            blocking(move || {
+                crate::store::prepare(&dir)?;
+                Ok((StateMachine::open(&dir, state)?, LogStore::open(&dir)?))
+            })
+            .await?
         };
         let raft = Raft::new(
             config.id,

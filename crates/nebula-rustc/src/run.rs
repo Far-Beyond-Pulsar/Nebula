@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use nebula_proto::BlobId;
 
-use crate::args::render;
+use crate::args::{render, Arg};
 use crate::gather::{linker, plain};
 use crate::manifest::{decode, encode, Answer, InputFile, Manifest, OutputFile};
 use crate::temp::TempDir;
@@ -135,20 +135,45 @@ fn respell(bytes: &mut [u8], root: &str) {
 /// Put a blob where the compiler will look for it. A compiled library, which
 /// is most of the bytes and which nothing writes to, is linked instead of
 /// copied: a linked build reads gigabytes of them for every compile. Anything
-/// else is copied, so that a crate's macro cannot write into the store.
-fn place(blob: &Path, to: &Path) -> io::Result<()> {
+/// else is copied, so that a crate's macro cannot write into the store, and so
+/// is anything named like what this compile writes (`own`).
+///
+/// What is already at `to` is removed, never written into: it may be a link to
+/// the blob itself (one file can be named by two paths, as `a/b` and
+/// `a/c/../b`), and writing there would empty the blob.
+fn place(blob: &Path, to: &Path, own: Option<&str>) -> io::Result<()> {
     const COMPILED: &[&str] = &[
         "rlib", "rmeta", "lib", "a", "o", "obj", "dll", "so", "dylib",
     ];
+    match std::fs::remove_file(to) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
     let compiled = to
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| COMPILED.contains(&e));
+    let written = own.is_some_and(|own| {
+        to.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains(own))
+    });
     // A link fails across drives, and past a file's limit of links.
-    if compiled && std::fs::hard_link(blob, to).is_ok() {
+    if compiled && !written && std::fs::hard_link(blob, to).is_ok() {
         return Ok(());
     }
     std::fs::copy(blob, to).map(drop)
+}
+
+/// What the names of this compile's outputs hold: cargo's `extra-filename`.
+fn own_suffix(args: &[Arg]) -> Option<&str> {
+    args.iter().find_map(|arg| match arg {
+        Arg::Text(text) => text
+            .strip_prefix("-C")
+            .unwrap_or(text)
+            .strip_prefix("extra-filename="),
+        _ => None,
+    })
 }
 
 /// Run the compiler below everything else on the machine, the agent that has to
@@ -277,6 +302,7 @@ fn compile(
         let dir = under(&root, dir)?;
         at("creating", &dir, std::fs::create_dir_all(&dir))?;
     }
+    let own = own_suffix(&manifest.args);
     let mut given = BTreeSet::new();
     for file in &manifest.files {
         let to = under(&root, &file.path)?;
@@ -284,7 +310,7 @@ fn compile(
             at("creating", parent, std::fs::create_dir_all(parent))?;
         }
         let blob = fetch_blob(file.blob).map_err(io::Error::other)?;
-        at("writing", &to, place(&blob, &to))?;
+        at("writing", &to, place(&blob, &to, own))?;
         given.insert(to);
     }
     log(&format!("{} input files", manifest.files.len()));
@@ -452,6 +478,30 @@ mod tests {
         let mut windows = br"x D:\w\root\C\a y".to_vec();
         respell(&mut windows, r"D:\w\root");
         assert_eq!(windows, br"x C:\\\\\\\\\\a y");
+    }
+
+    #[test]
+    fn placing_a_blob_never_writes_into_what_is_there() {
+        let dir = TempDir::new(&std::env::temp_dir()).unwrap();
+        let (blob, other) = (dir.path().join("blob"), dir.path().join("other"));
+        std::fs::write(&blob, b"library").unwrap();
+        std::fs::write(&other, b"changed").unwrap();
+        let job = dir.path().join("job");
+        std::fs::create_dir_all(job.join("ws")).unwrap();
+        // One file named by two paths, then another blob over it.
+        let (to, again) = (job.join("a.rlib"), job.join("ws/../a.rlib"));
+        place(&blob, &to, None).unwrap();
+        place(&blob, &again, None).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"library");
+        place(&other, &to, None).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"changed");
+        assert_eq!(std::fs::read(&blob).unwrap(), b"library");
+        assert_eq!(std::fs::read(&other).unwrap(), b"changed");
+        // What the compile writes itself is its own copy.
+        let own = job.join("libb-7f.rlib");
+        place(&blob, &own, Some("-7f")).unwrap();
+        std::fs::write(&own, b"rebuilt").unwrap();
+        assert_eq!(std::fs::read(&blob).unwrap(), b"library");
     }
 
     #[test]

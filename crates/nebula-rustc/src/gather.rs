@@ -263,6 +263,13 @@ pub fn gather(
                     paths.insert(code);
                 }
             }
+            // A Windows linker reads a DLL through the library beside it.
+            if i.links() && path.extension().is_some_and(|e| e == "dll") {
+                let imports = path.with_extension("dll.lib");
+                if imports.is_file() {
+                    paths.insert(imports);
+                }
+            }
             paths.insert(path);
         }
     }

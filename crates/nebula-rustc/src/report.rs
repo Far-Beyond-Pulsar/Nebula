@@ -20,6 +20,11 @@ pub fn cluster(config: &Config, name: &str, start_ms: u64, machine: Option<&str>
     write(config, name, start_ms, "cluster", machine, "", "");
 }
 
+/// A compile that ended in an error without being done on this machine.
+pub fn failed(config: &Config, name: &str, start_ms: u64, code: &str, why: &str) {
+    write(config, name, start_ms, "cluster", None, code, why);
+}
+
 pub fn local(config: &Config, name: &str, start_ms: u64, code: &str, why: &str) {
     write(config, name, start_ms, "pc", None, code, why);
 }

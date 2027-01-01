@@ -74,6 +74,57 @@ fn read_file<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     }
 }
 
+/// The format of what a coordinator saves. Raise it with any change to a type
+/// that is written to the log or a snapshot: the encoding does not describe
+/// itself, so data of another format cannot be read. The test
+/// `the_saved_format_is_the_one_that_is_named` fails on such a change.
+pub const DATA_FORMAT: u32 = 2;
+
+/// Make `dir` ready for [`StateMachine::open`] and [`LogStore::open`]. Data of
+/// another format is moved aside, and the group starts empty: builds, settings
+/// and the plugin set are gone, and plugins have to be published again. Only
+/// the newest such copy is kept.
+pub fn prepare(dir: &Path) -> io::Result<()> {
+    let marker = dir.join("format");
+    let held = dir.join("snapshot").exists()
+        || dir.join("vote").exists()
+        || fs::read_dir(dir.join("log")).is_ok_and(|mut log| log.next().is_some());
+    let named = match fs::read_to_string(&marker) {
+        Ok(text) => text.trim().parse::<u32>().ok(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    let stale = held
+        && match named {
+            Some(named) => named != DATA_FORMAT,
+            // Saved before formats were named: readable or not.
+            None => {
+                let read = StateMachine::open(dir, Arc::default())
+                    .map(drop)
+                    .and_then(|()| LogStore::open(dir).map(drop));
+                match read {
+                    Ok(()) => false,
+                    Err(e) if e.kind() == io::ErrorKind::InvalidData => true,
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+    if stale {
+        let aside = dir.with_extension("old");
+        if aside.exists() {
+            fs::remove_dir_all(&aside)?;
+        }
+        fs::rename(dir, &aside)?;
+        tracing::warn!(
+            "the saved data is of an older format that this version cannot read. It was moved to \
+             {} and this coordinator starts empty: publish the plugins again",
+            aside.display()
+        );
+    }
+    fs::create_dir_all(dir)?;
+    write_atomic(&marker, DATA_FORMAT.to_string().as_bytes())
+}
+
 /// What is in memory of the log. Raft writes one thing at a time, so the lock
 /// is never held over disk work, only over changes to this.
 struct Log {
@@ -410,5 +461,85 @@ impl RaftStateMachine<Types> for StateMachine {
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<Types>>, StoreError> {
         Ok(self.snapshot.lock().await.clone().map(as_snapshot))
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    #[test]
+    fn data_of_another_format_is_set_aside() {
+        let home = std::env::temp_dir().join(format!("nebula-format-{}", std::process::id()));
+        let dir = home.join("raft");
+        let _ = fs::remove_dir_all(&home);
+        // A new folder is only marked.
+        prepare(&dir).unwrap();
+        assert!(!dir.with_extension("old").exists());
+        // Data from before formats were named that cannot be read.
+        fs::remove_file(dir.join("format")).unwrap();
+        fs::write(dir.join("snapshot"), [1, 0xff, 0xff]).unwrap();
+        prepare(&dir).unwrap();
+        assert!(dir.with_extension("old").join("snapshot").exists());
+        assert!(!dir.join("snapshot").exists());
+        // Data that names another format.
+        fs::write(dir.join("vote"), b"x").unwrap();
+        fs::write(dir.join("format"), "1").unwrap();
+        prepare(&dir).unwrap();
+        assert!(dir.with_extension("old").join("vote").exists());
+        assert!(!dir.join("vote").exists());
+        fs::remove_dir_all(&home).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod format_pin {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    use nebula_proto::wire::{Policy, Requirements, Submission};
+    use nebula_proto::{BuildId, Graph, JobSpec, LaneKind};
+
+    use super::*;
+    use crate::state::{Command, State};
+
+    /// What is saved, with every list and option filled, so that a field that
+    /// is added, removed or changed changes these bytes.
+    fn sample() -> (Vec<u8>, Vec<u8>) {
+        let mut graph = Graph::new();
+        graph
+            .add(JobSpec::new("t", "k", LaneKind::Cpu))
+            .expect("a job");
+        let submission = Submission {
+            build: BuildId(Default::default()),
+            label: "l".into(),
+            graph,
+            inputs: vec![nebula_proto::BlobId::of(b"i")],
+            requirements: vec![Requirements::default()],
+            policy: Policy {
+                only: vec!["a".into()],
+                never: vec!["b".into()],
+                priority: 1,
+                fresh: true,
+            },
+        };
+        let command = Command::Submit {
+            submission: Box::new(submission),
+            set: 0,
+        };
+        let mut state = State::default();
+        let written = encode(&command);
+        state.apply(1, command);
+        (written, encode(&state))
+    }
+
+    #[test]
+    fn the_saved_format_is_the_one_that_is_named() {
+        let mut hash = DefaultHasher::new();
+        sample().hash(&mut hash);
+        assert_eq!(
+            (DATA_FORMAT, hash.finish()),
+            (2, 9687782115354571293),
+            "what is saved has changed: raise DATA_FORMAT and put both here"
+        );
     }
 }

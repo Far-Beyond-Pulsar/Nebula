@@ -208,10 +208,16 @@ fn write_outputs(manifest: &Manifest, answer: &Answer) -> io::Result<()> {
 struct Here {
     code: &'static str,
     why: String,
+    /// What the compiler on an agent said, if one ran and failed.
+    said: Option<Box<Answer>>,
 }
 
 fn here(code: &'static str) -> impl Fn(String) -> Here {
-    move |why| Here { code, why }
+    move |why| Here {
+        code,
+        why,
+        said: None,
+    }
 }
 
 /// The arguments, with those that a file holds (`@file`, which cargo uses when
@@ -300,12 +306,23 @@ fn send(config: &Config, call: &Call) -> Result<Done, Here> {
                 });
             }
             Ok((answer, machine)) => {
-                last = here("failed-there")(format!(
+                let wrong = is_the_codes_error(&answer.stderr);
+                let code = if wrong {
+                    "compile-error"
+                } else {
+                    "failed-there"
+                };
+                last = here(code)(format!(
                     "the remote compile exited with {} on {}: {}",
                     answer.code,
                     machine.as_deref().unwrap_or("an agent"),
                     first_error(&answer.stderr)
                 ));
+                last.said = Some(Box::new(answer));
+                // Another machine would say the same.
+                if wrong {
+                    break;
+                }
             }
             Err(error) => last = here("cluster")(error.to_string()),
         }
@@ -319,9 +336,70 @@ fn send(config: &Config, call: &Call) -> Result<Done, Here> {
     Err(last)
 }
 
+/// Errors that a machine can cause by not having what the caller's has.
+const MAY_BE_THE_MACHINE: &[&str] = &[
+    "E0460", "E0461", "E0462", "E0463", "E0464", "E0465", "E0514", "E0519", "E0523", "E0554",
+    "E0583", "E0786",
+];
+
+/// Whether a failed compile is plainly a mistake in the code, which every
+/// machine would report: each error has a number of the compiler's and a place
+/// in a file. Anything else (a linker, a missing file, a macro that stopped) may
+/// be the agent's doing, and this machine's compiler has the last word on it.
+fn is_the_codes_error(stderr: &[u8]) -> bool {
+    let mut found = false;
+    for line in String::from_utf8_lossy(stderr).lines() {
+        let Ok(said) = serde_json::from_str::<serde_json::Value>(line) else {
+            // Cargo asks for messages as JSON: anything else is not rustc's
+            // account of the code.
+            return false;
+        };
+        if said["level"] != "error" {
+            continue;
+        }
+        let message = said["message"].as_str().unwrap_or_default();
+        if message.starts_with("aborting due to") {
+            continue;
+        }
+        let numbered = said["code"]["code"]
+            .as_str()
+            .is_some_and(|code| !MAY_BE_THE_MACHINE.contains(&code));
+        if !numbered || said["spans"].as_array().is_none_or(Vec::is_empty) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+/// Whether a compile that `NEBULA_RUSTC_REQUIRE` holds to the cluster failed
+/// to get it done there. What a setting keeps on this machine on purpose does
+/// not count.
+fn not_delivered(code: &str) -> bool {
+    matches!(code, "no-cluster" | "cluster" | "failed-there")
+}
+
+/// Give cargo all that a compiler elsewhere said, and its exit code.
+fn pass_on(answer: &Answer) -> i32 {
+    let _ = io::stdout().write_all(&answer.stdout);
+    let _ = io::stderr().write_all(&answer.stderr);
+    answer.code
+}
+
 /// The line of a failed compile's messages that best says what failed.
 fn first_error(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
+    // A linker's own errors say what is wrong; rustc's line only that it ran.
+    // They are inside a message, where JSON has made each line end an escape.
+    let linker: Vec<&str> = text
+        .split('\n')
+        .flat_map(|line| line.split("\\n"))
+        .filter(|line| line.contains("error LNK") || line.contains("undefined reference"))
+        .take(5)
+        .collect();
+    if !linker.is_empty() {
+        return linker.join(" | ").chars().take(2000).collect();
+    }
     let line = text
         .lines()
         .find(|line| line.contains("error"))
@@ -373,15 +451,23 @@ pub fn run(config: &Config, call: &Call) -> i32 {
         },
         Err(why) => why,
     };
-    if config.require && why.code != "query" {
+    if why.code == "compile-error" {
+        if let Some(said) = &why.said {
+            log::line(log, &format!("{name}: failed on the cluster: {}", why.why));
+            report::failed(config, &name, started, why.code, &why.why);
+            return pass_on(said);
+        }
+    }
+    if config.require && not_delivered(why.code) {
         log::line(log, &format!("{name}: not compiled: {}", why.why));
-        report::local(config, &name, started, why.code, &why.why);
+        report::failed(config, &name, started, why.code, &why.why);
+        let code = why.said.as_deref().map_or(1, pass_on);
         eprintln!(
             "error: nebula-rustc: the cluster did not compile {name}, and this build may not \
              compile it here (NEBULA_RUSTC_REQUIRE=1): {}",
             why.why
         );
-        return 1;
+        return code;
     }
     log::line(log, &format!("{name}: compiling here: {}", why.why));
     // A question about the compiler is no compile of a crate.
@@ -397,6 +483,48 @@ pub fn run(config: &Config, call: &Call) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mistake_in_the_code_is_told_from_a_machines() {
+        let error = |code: &str, spans: &str| {
+            format!(
+                "{{\"level\":\"error\",\"message\":\"m\",\"code\":{code},\"spans\":{spans}}}\n\
+                 {{\"level\":\"error\",\"message\":\"aborting due to 1 previous error\",\
+                 \"code\":null,\"spans\":[]}}\n"
+            )
+        };
+        let typed = error(r#"{"code":"E0308"}"#, "[{}]");
+        assert!(is_the_codes_error(typed.as_bytes()));
+        for other in [
+            error(r#"{"code":"E0463"}"#, "[{}]"),
+            error("null", "[{}]"),
+            error(r#"{"code":"E0308"}"#, "[]"),
+            "error: linking with `link.exe` failed\n".into(),
+            String::new(),
+        ] {
+            assert!(!is_the_codes_error(other.as_bytes()), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_linkers_own_lines_are_kept() {
+        let said = br#"{"level":"error","message":"linking failed","rendered":"error: linking failed\n  = note: a.obj : error LNK2019: unresolved external symbol x\r\n b.dll : fatal error LNK1120: 1 unresolved externals\n"}"#;
+        let kept = first_error(said);
+        assert!(
+            kept.contains("LNK2019") && kept.contains("LNK1120"),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn only_the_cluster_failing_counts_against_requiring_it() {
+        for code in ["no-cluster", "cluster", "failed-there"] {
+            assert!(not_delivered(code), "{code}");
+        }
+        for code in ["this-machine", "small", "query", "compile-error", "inputs"] {
+            assert!(!not_delivered(code), "{code}");
+        }
+    }
 
     fn words(line: &str) -> Vec<OsString> {
         line.split_whitespace().map(OsString::from).collect()
