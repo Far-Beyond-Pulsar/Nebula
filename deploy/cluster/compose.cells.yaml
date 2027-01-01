@@ -1,0 +1,125 @@
+# Adds a large cluster to the cluster test, beside the small one: a root of
+# three coordinators, a cell "east" of three and a cell "west" of one, with two
+# agents each. The `cells` scenario runs against it; see README.md.
+
+x-keys: &keys
+  NEBULA_CLUSTER_KEY: e2adc77ff8bad241696a4d0e8a3ee0170a0d6d6508e12c088372b42ffe1633d6
+  NEBULA_SUBMIT_KEY: 7d6512b8f22339547d78d9e3599aa07dfe1526cd07242362e535befa76b1ebfa
+  NEBULA_ADMIN_KEY: a9a731a2ae7fa0a990fbc46cb0cad3cfb57a9fa7b73e00fcb4ecb0361feea1ae
+
+x-node: &node
+  image: nebula-cluster-test:local
+  pull_policy: never
+  init: true
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "2" }
+
+x-coordinator: &coordinator
+  <<: *node
+  command: [nebula-coordinator]
+  mem_limit: ${NEBULA_TEST_COORDINATOR_MEMORY:-512m}
+  memswap_limit: ${NEBULA_TEST_COORDINATOR_MEMORY:-512m}
+
+x-root-env: &root-env
+  <<: *keys
+  NEBULA_ROOT_GROUP: "true"
+  NEBULA_PEERS: 1=root-1:7440,2=root-2:7440,3=root-3:7440
+  NEBULA_DATA_DIR: /var/lib/nebula
+  # Shorter than the default, so that the test does not sit waiting.
+  NEBULA_CELL_DOWN_AFTER_MS: "6000"
+
+x-cell-env: &cell-env
+  <<: *keys
+  NEBULA_ROOT: root-1:7440,root-2:7440,root-3:7440
+  NEBULA_DATA_DIR: /var/lib/nebula
+
+x-east-env: &east-env
+  <<: *cell-env
+  NEBULA_CELL: east
+  NEBULA_PEERS: 1=east-1:7440,2=east-2:7440,3=east-3:7440
+
+x-agent: &agent
+  <<: *node
+  mem_limit: ${NEBULA_TEST_CELL_AGENT_MEMORY:-512m}
+  memswap_limit: ${NEBULA_TEST_CELL_AGENT_MEMORY:-512m}
+  command: [nebula-agent, --cpu-lanes=2, "--gpu=fake:8192"]
+
+x-agent-env: &agent-env
+  <<: *keys
+  NEBULA_DATA_DIR: /var/lib/nebula
+  NEBULA_HOST: /usr/local/bin/nebula-testhost
+  NEBULA_PLUGIN_PUBLIC_KEY: 978356d53e4e657bcaf93e5529f2fbd696148520e2306c1ef9a5152fe18524fe
+
+x-east-agent-env: &east-agent-env
+  <<: *agent-env
+  NEBULA_COORDINATORS: east-1:7440,east-2:7440,east-3:7440
+
+x-west-agent-env: &west-agent-env
+  <<: *agent-env
+  NEBULA_COORDINATORS: west-1:7440
+
+services:
+  root-1:
+    <<: *coordinator
+    hostname: root-1
+    environment: { <<: *root-env, NEBULA_ID: "1" }
+  root-2:
+    <<: *coordinator
+    hostname: root-2
+    environment: { <<: *root-env, NEBULA_ID: "2" }
+  root-3:
+    <<: *coordinator
+    hostname: root-3
+    environment: { <<: *root-env, NEBULA_ID: "3" }
+
+  east-1:
+    <<: *coordinator
+    hostname: east-1
+    environment: { <<: *east-env, NEBULA_ID: "1" }
+  east-2:
+    <<: *coordinator
+    hostname: east-2
+    environment: { <<: *east-env, NEBULA_ID: "2" }
+  east-3:
+    <<: *coordinator
+    hostname: east-3
+    environment: { <<: *east-env, NEBULA_ID: "3" }
+  west-1:
+    <<: *coordinator
+    hostname: west-1
+    environment:
+      { <<: *cell-env, NEBULA_CELL: west, NEBULA_PEERS: "1=west-1:7440", NEBULA_ID: "1" }
+
+  east-agent-1:
+    <<: *agent
+    hostname: east-agent-1
+    environment: { <<: *east-agent-env, NEBULA_NAME: east-agent-1, NEBULA_ADVERTISE: "east-agent-1:7450" }
+  east-agent-2:
+    <<: *agent
+    hostname: east-agent-2
+    environment: { <<: *east-agent-env, NEBULA_NAME: east-agent-2, NEBULA_ADVERTISE: "east-agent-2:7450" }
+  west-agent-1:
+    <<: *agent
+    hostname: west-agent-1
+    environment: { <<: *west-agent-env, NEBULA_NAME: west-agent-1, NEBULA_ADVERTISE: "west-agent-1:7450" }
+  west-agent-2:
+    <<: *agent
+    hostname: west-agent-2
+    environment: { <<: *west-agent-env, NEBULA_NAME: west-agent-2, NEBULA_ADVERTISE: "west-agent-2:7450" }
+
+  test:
+    environment:
+      NEBULA_TEST_CELLS_ROOT: root-1:7440,root-2:7440,root-3:7440
+    depends_on:
+      - root-1
+      - root-2
+      - root-3
+      - east-1
+      - east-2
+      - east-3
+      - west-1
+      - east-agent-1
+      - east-agent-2
+      - west-agent-1
+      - west-agent-2

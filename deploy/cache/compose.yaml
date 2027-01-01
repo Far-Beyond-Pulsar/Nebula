@@ -1,0 +1,38 @@
+# A Garnet cluster of three primaries and three replicas, as a cache for
+# sccache. form-cluster.sh joins the nodes after the first `up`, and
+# nebula-cache-watch promotes a replica when a primary dies. See README.md.
+#
+# The nodes use the host's network, so that the address each one announces is
+# the address every client reaches it at. Node i listens on port 7000 + i;
+# nodes 3 to 5 are the replicas of nodes 0 to 2.
+
+x-node: &node
+  image: ${GARNET_IMAGE:-ghcr.io/microsoft/garnet:latest}
+  network_mode: host
+  restart: unless-stopped
+  # Far above --memory: large values, replication and .NET take the rest.
+  mem_limit: ${NEBULA_CACHE_CONTAINER_MEMORY:-2g}
+  environment:
+    # Collect sooner and keep one heap, not one for each processor.
+    DOTNET_gcServer: "0"
+  volumes: [./garnet.conf:/etc/nebula/garnet.conf:ro]
+  # Nothing is written to disk but Docker's log of the output.
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "3" }
+
+x-shared:
+  - &config --config-import-path=/etc/nebula/garnet.conf
+  - &bind --bind=${NEBULA_CACHE_IP:-127.0.0.1}
+  - &announce --cluster-announce-ip=${NEBULA_CACHE_IP:-127.0.0.1}
+  - &memory --memory=${NEBULA_CACHE_MEMORY:-256m}
+  - &password --password=${NEBULA_CACHE_PASSWORD:?set a password, since whoever can write the cache can run code in every build}
+  - &peers --cluster-password=${NEBULA_CACHE_PASSWORD}
+
+services:
+  node0: { <<: *node, command: [--port=7000, *config, *bind, *announce, *memory, *password, *peers] }
+  node1: { <<: *node, command: [--port=7001, *config, *bind, *announce, *memory, *password, *peers] }
+  node2: { <<: *node, command: [--port=7002, *config, *bind, *announce, *memory, *password, *peers] }
+  node3: { <<: *node, command: [--port=7003, *config, *bind, *announce, *memory, *password, *peers] }
+  node4: { <<: *node, command: [--port=7004, *config, *bind, *announce, *memory, *password, *peers] }
+  node5: { <<: *node, command: [--port=7005, *config, *bind, *announce, *memory, *password, *peers] }

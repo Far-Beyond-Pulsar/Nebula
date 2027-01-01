@@ -1,0 +1,26 @@
+[package]
+name        = "nebula-coordinator"
+version     = "0.1.0"
+edition     = "2021"
+description = "Holds a Nebula cluster's builds and schedules them. Run 3 or 5 of them."
+license     = "MIT OR Apache-2.0"
+authors     = ["Far Beyond Pulsar"]
+repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
+
+[dependencies]
+nebula-proto = { workspace = true }
+nebula-net = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true }
+tracing-subscriber = { workspace = true }
+openraft = { workspace = true }
+bincode = { workspace = true, features = ["std", "serde"] }
+
+[dev-dependencies]
+uuid = { workspace = true }
+
+[lints]
+workspace = true

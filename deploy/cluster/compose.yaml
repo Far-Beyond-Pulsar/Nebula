@@ -1,0 +1,112 @@
+# Three coordinators, four agents and the test that disturbs them. See
+# README.md; `run.sh` and `run.ps1` are the one command.
+#
+# The keys below are only for this test, which publishes no port.
+
+name: nebula-cluster-test
+
+x-keys: &keys
+  NEBULA_CLUSTER_KEY: e2adc77ff8bad241696a4d0e8a3ee0170a0d6d6508e12c088372b42ffe1633d6
+  NEBULA_SUBMIT_KEY: 7d6512b8f22339547d78d9e3599aa07dfe1526cd07242362e535befa76b1ebfa
+  NEBULA_ADMIN_KEY: a9a731a2ae7fa0a990fbc46cb0cad3cfb57a9fa7b73e00fcb4ecb0361feea1ae
+
+x-node: &node
+  image: nebula-cluster-test:local
+  pull_policy: never
+  init: true
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "2" }
+
+x-coordinator: &coordinator
+  <<: *node
+  command: [nebula-coordinator]
+  mem_limit: ${NEBULA_TEST_COORDINATOR_MEMORY:-512m}
+  memswap_limit: ${NEBULA_TEST_COORDINATOR_MEMORY:-512m}
+
+x-coordinator-env: &coordinator-env
+  <<: *keys
+  NEBULA_PEERS: 1=coordinator-1:7440,2=coordinator-2:7440,3=coordinator-3:7440
+  NEBULA_DATA_DIR: /var/lib/nebula
+  # Shorter than the default, so that the test does not sit waiting.
+  NEBULA_REFUSED_WAIT_MS: "5000"
+
+x-agent: &agent
+  <<: *node
+  mem_limit: ${NEBULA_TEST_AGENT_MEMORY:-3g}
+  memswap_limit: ${NEBULA_TEST_AGENT_MEMORY:-3g}
+
+x-agent-env: &agent-env
+  <<: *keys
+  NEBULA_COORDINATORS: coordinator-1:7440,coordinator-2:7440,coordinator-3:7440
+  NEBULA_DATA_DIR: /var/lib/nebula
+  NEBULA_HOST: /usr/local/bin/nebula-testhost
+  NEBULA_PLUGIN_PUBLIC_KEY: 978356d53e4e657bcaf93e5529f2fbd696148520e2306c1ef9a5152fe18524fe
+
+x-agent-command: &agent-command
+  - nebula-agent
+  - --cpu-lanes=${NEBULA_TEST_AGENT_LANES:-2}
+  - --gpu=fake:8192
+
+services:
+  coordinator-1:
+    <<: *coordinator
+    hostname: coordinator-1
+    environment: { <<: *coordinator-env, NEBULA_ID: "1" }
+  coordinator-2:
+    <<: *coordinator
+    hostname: coordinator-2
+    environment: { <<: *coordinator-env, NEBULA_ID: "2" }
+  coordinator-3:
+    <<: *coordinator
+    hostname: coordinator-3
+    environment: { <<: *coordinator-env, NEBULA_ID: "3" }
+
+  agent-1:
+    <<: *agent
+    hostname: agent-1
+    command: *agent-command
+    environment: { <<: *agent-env, NEBULA_NAME: agent-1, NEBULA_ADVERTISE: "agent-1:7450" }
+  agent-2:
+    <<: *agent
+    hostname: agent-2
+    command: *agent-command
+    environment: { <<: *agent-env, NEBULA_NAME: agent-2, NEBULA_ADVERTISE: "agent-2:7450" }
+  agent-3:
+    <<: *agent
+    hostname: agent-3
+    command: *agent-command
+    environment: { <<: *agent-env, NEBULA_NAME: agent-3, NEBULA_ADVERTISE: "agent-3:7450" }
+  agent-4:
+    <<: *agent
+    hostname: agent-4
+    command: *agent-command
+    environment: { <<: *agent-env, NEBULA_NAME: agent-4, NEBULA_ADVERTISE: "agent-4:7450" }
+
+  test:
+    image: nebula-cluster-test:local
+    build:
+      context: ../..
+      dockerfile: deploy/cluster/Dockerfile
+    command: [nebula-cluster-test]
+    init: true
+    mem_limit: ${NEBULA_TEST_DRIVER_MEMORY:-4g}
+    memswap_limit: ${NEBULA_TEST_DRIVER_MEMORY:-4g}
+    environment:
+      <<: *keys
+      NEBULA_COORDINATORS: coordinator-1:7440,coordinator-2:7440,coordinator-3:7440
+      NEBULA_PLUGIN_SIGN_SECRET: 73cf77f278bb05dbdd2de4d87ab89a39e842648459259051ee05a4014ac13cf6
+      NEBULA_TEST_AGENTS: agent-1,agent-2,agent-3,agent-4
+      NEBULA_TEST_ONLY: ${NEBULA_TEST_ONLY:-}
+      NEBULA_TEST_SEED: ${NEBULA_TEST_SEED:-1}
+      NEBULA_TEST_BUILDS: ${NEBULA_TEST_BUILDS:-40}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      - coordinator-1
+      - coordinator-2
+      - coordinator-3
+      - agent-1
+      - agent-2
+      - agent-3
+      - agent-4

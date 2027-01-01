@@ -62,8 +62,10 @@ pub enum EventKind {
 /// One [`EventKind`] of one job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Event {
-    /// Counts up from 1 within a build with no gaps, so a reader that
-    /// reconnects (to any leader) asks for what comes after the last it saw.
+    /// Increases within a build, so a reader that reconnects (to any leader)
+    /// asks for what comes after the last it saw. On one machine it counts up
+    /// from 1; a cluster leaves a gap when its leader changes (the term is in
+    /// the upper bits), and may then tell an outcome it had told before.
     pub seq: u64,
     /// Nanoseconds since the Unix epoch.
     pub at_ns: u64,

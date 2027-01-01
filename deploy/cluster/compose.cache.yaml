@@ -1,0 +1,107 @@
+# Adds the shared cache of deploy/cache to the cluster test: six Garnet nodes,
+# the job that joins them, the watcher, and the scenario "cache". `run.sh
+# --cache` and `run.ps1 --cache` use it.
+#
+# Garnet tells clients the address of each node, so the six share the network
+# of one container with an address that is fixed. Set NEBULA_TEST_CACHE_SUBNET
+# and NEBULA_TEST_CACHE_IP if the default is in use here.
+
+x-ip: &ip ${NEBULA_TEST_CACHE_IP:-172.29.213.10}
+x-password: &password only-for-the-cluster-test
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: 10m, max-file: "2" }
+
+x-node: &node
+  image: nebula-cluster-test-garnet:local
+  pull_policy: never
+  network_mode: service:cache-net
+  mem_limit: ${NEBULA_CACHE_CONTAINER_MEMORY:-1g}
+  memswap_limit: ${NEBULA_CACHE_CONTAINER_MEMORY:-1g}
+  environment:
+    DOTNET_gcServer: "0"
+  depends_on: [cache-net]
+  logging: *logging
+
+x-args:
+  - &config --config-import-path=/etc/nebula/garnet.conf
+  # The .NET image has no libaio, and nothing here is written to disk.
+  - &device --device-type=RandomAccess
+  - &bind --bind=${NEBULA_TEST_CACHE_IP:-172.29.213.10}
+  - &announce --cluster-announce-ip=${NEBULA_TEST_CACHE_IP:-172.29.213.10}
+  - &memory --memory=${NEBULA_CACHE_MEMORY:-64m}
+  - &auth --password=only-for-the-cluster-test
+  - &peers --cluster-password=only-for-the-cluster-test
+
+services:
+  cache-net:
+    image: nebula-cluster-test:local
+    pull_policy: never
+    init: true
+    command: [sleep, infinity]
+    mem_limit: 64m
+    networks:
+      cache: { ipv4_address: *ip }
+
+  cache-node-0:
+    <<: *node
+    build:
+      context: ../..
+      dockerfile: deploy/cluster/Dockerfile.cache
+      target: node
+    command: [--port=7000, *config, *bind, *announce, *memory, *auth, *peers, *device]
+  cache-node-1: { <<: *node, command: [--port=7001, *config, *bind, *announce, *memory, *auth, *peers, *device] }
+  cache-node-2: { <<: *node, command: [--port=7002, *config, *bind, *announce, *memory, *auth, *peers, *device] }
+  cache-node-3: { <<: *node, command: [--port=7003, *config, *bind, *announce, *memory, *auth, *peers, *device] }
+  cache-node-4: { <<: *node, command: [--port=7004, *config, *bind, *announce, *memory, *auth, *peers, *device] }
+  cache-node-5: { <<: *node, command: [--port=7005, *config, *bind, *announce, *memory, *auth, *peers, *device] }
+
+  cache-form:
+    image: nebula-cluster-test-form:local
+    build:
+      context: ../..
+      dockerfile: deploy/cluster/Dockerfile.cache
+      target: form
+    network_mode: service:cache-net
+    environment:
+      NEBULA_CACHE_IP: *ip
+      NEBULA_CACHE_PASSWORD: *password
+    depends_on:
+      - cache-node-0
+      - cache-node-1
+      - cache-node-2
+      - cache-node-3
+      - cache-node-4
+      - cache-node-5
+
+  cache-watch:
+    image: nebula-cluster-test:local
+    pull_policy: never
+    init: true
+    command: [nebula-cache-watch]
+    networks: [cache]
+    mem_limit: 128m
+    environment:
+      NEBULA_CACHE_NODES: ${NEBULA_TEST_CACHE_IP:-172.29.213.10}:7000,${NEBULA_TEST_CACHE_IP:-172.29.213.10}:7001,${NEBULA_TEST_CACHE_IP:-172.29.213.10}:7002
+      NEBULA_CACHE_PASSWORD: *password
+    depends_on:
+      cache-form: { condition: service_completed_successfully }
+    logging: *logging
+
+  test:
+    build:
+      args:
+        WITH_SCCACHE: "yes"
+    networks: [default, cache]
+    environment:
+      NEBULA_TEST_CACHE_IP: *ip
+      NEBULA_TEST_CACHE_PASSWORD: *password
+    depends_on:
+      cache-watch: { condition: service_started }
+
+networks:
+  cache:
+    ipam:
+      config:
+        - subnet: ${NEBULA_TEST_CACHE_SUBNET:-172.29.213.0/24}

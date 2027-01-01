@@ -1,0 +1,18 @@
+[package]
+name        = "nebula-cluster-test"
+version     = "0.1.0"
+edition     = "2021"
+description = "Drives a cluster in Docker: runs builds, kills and cuts off machines, and checks how every build ends."
+license     = "MIT OR Apache-2.0"
+authors     = ["Far Beyond Pulsar"]
+repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
+publish     = false
+
+[dependencies]
+nebula-client = { workspace = true }
+nebula-net = { workspace = true }
+nebula-proto = { workspace = true }
+tokio = { workspace = true }
+
+[lints]
+workspace = true
