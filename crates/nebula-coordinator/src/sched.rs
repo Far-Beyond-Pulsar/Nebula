@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 
 use nebula_proto::wire::{
-    AgentInfo, AgentStatus, CheckAnswer, Gpu, Heartbeat, JobResult, Lease, Location, Orders,
-    RefusedPlugin, Requirements, Running, Verdict,
+    AgentInfo, AgentStatus, CheckAnswer, Gpu, Heartbeat, JobResult, Lease, Location, MachineLoad,
+    Orders, RefusedPlugin, Requirements, Running, Verdict,
 };
 use nebula_proto::{
     BlobId, BuildId, BuilderInfo, BuilderRef, JobId, JobSpec, LaneKind, Outcome, PluginEntry,
@@ -80,6 +80,7 @@ struct Agent {
     info: AgentInfo,
     blobs: HashSet<BlobId>,
     free_memory: u64,
+    load: MachineLoad,
     paused: bool,
     ready_set: u64,
     held_sets: Vec<u64>,
@@ -316,6 +317,7 @@ fn status_of(a: &Agent) -> AgentStatus {
         refused: a.refused.clone(),
         paused: a.paused,
         alive: true,
+        load: a.load.clone(),
     }
 }
 
@@ -448,6 +450,7 @@ impl Scheduler {
             name.clone(),
             Agent {
                 free_memory: info.memory_bytes,
+                load: MachineLoad::default(),
                 paused: false,
                 ready_set: info.ready_set,
                 held_sets: Vec::new(),
@@ -477,6 +480,7 @@ impl Scheduler {
         };
         agent.seen = now;
         agent.free_memory = beat.free_memory_bytes;
+        agent.load.clone_from(&beat.load);
         agent.paused = beat.paused;
         agent.ready_set = beat.ready_set;
         agent.held_sets.clone_from(&beat.held_sets);

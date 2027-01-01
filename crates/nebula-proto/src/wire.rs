@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Changes whenever a message does. Both ends must match.
-pub const PROTOCOL: u32 = 5;
+pub const PROTOCOL: u32 = 6;
 /// The longest a leader holds a heartbeat or event request before answering.
 pub const HOLD_MS: u64 = 500;
 /// The most blob bytes one message carries.
@@ -187,6 +187,54 @@ pub struct AgentEvent {
     pub kind: EventKind,
 }
 
+/// One graphics card of a machine as it is now. A figure the machine does not
+/// tell is `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuLoad {
+    pub name: String,
+    pub busy_percent: Option<u8>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_total_bytes: Option<u64>,
+}
+
+/// How busy a machine is, measured by its agent about once a second. It is the
+/// whole machine's load, not only the agent's jobs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineLoad {
+    /// Each logical processor, 0 to 100.
+    pub core_percent: Vec<u8>,
+    /// The disk that holds the agent's data folder.
+    pub disk_total_bytes: u64,
+    pub disk_free_bytes: u64,
+    /// Bytes per second over every disk.
+    pub disk_read_rate: u64,
+    pub disk_write_rate: u64,
+    /// Bytes per second over every network interface but the loopback.
+    pub net_receive_rate: u64,
+    pub net_send_rate: u64,
+    /// The cards the machine has, whether or not the agent gives them lanes.
+    pub gpus: Vec<GpuLoad>,
+}
+
+/// One job on one lane, from its start to its end.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaneRun {
+    pub machine: String,
+    pub lane: LaneKind,
+    pub index: u32,
+    pub build: BuildId,
+    pub job: JobId,
+    /// The build's label and the job's title.
+    pub label: String,
+    pub title: String,
+    /// Nanoseconds since the Unix epoch on the leader's clock.
+    pub start_ns: u64,
+    /// `None` while it runs.
+    pub end_ns: Option<u64>,
+    /// `None` while it runs.
+    pub succeeded: Option<bool>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Heartbeat {
     pub name: String,
@@ -204,6 +252,7 @@ pub struct Heartbeat {
     pub held_sets: Vec<u64>,
     /// The plugins it refused, in the sets it holds.
     pub refused: Vec<RefusedPlugin>,
+    pub load: MachineLoad,
 }
 
 /// A job given to an agent.
@@ -260,6 +309,7 @@ pub struct AgentStatus {
     pub refused: Vec<RefusedPlugin>,
     pub paused: bool,
     pub alive: bool,
+    pub load: MachineLoad,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,6 +401,11 @@ pub enum Request {
     /// Where each blob is, or where to upload it if nowhere.
     Locate(Vec<BlobId>),
     Cluster,
+    /// The lane runs that started or ended after revision `after`, which the
+    /// last answer gave as `next`; 0 asks for all that are kept.
+    History {
+        after: u64,
+    },
 
     // Admin only.
     ChangePlugins(PluginChange),
@@ -410,6 +465,12 @@ pub enum Response {
     Checked(CheckAnswer),
     Located(Vec<Location>),
     Cluster(Box<ClusterStatus>),
+    /// A run that ends is told again. With more than one answer's worth, ask
+    /// again with `next`.
+    History {
+        runs: Vec<LaneRun>,
+        next: u64,
+    },
     /// Answers `ChangePlugins`: the new set's number.
     Changed {
         set: u64,
@@ -433,7 +494,12 @@ impl Role {
         use Request::*;
         match request {
             ChangePlugins(_) | SetSettings(_) => self == Role::Admin,
-            Submit(_) | Cancel(_) | Events { .. } | Status(_) | CheckBuild { .. } => {
+            Submit(_)
+            | Cancel(_)
+            | Events { .. }
+            | History { .. }
+            | Status(_)
+            | CheckBuild { .. } => {
                 matches!(self, Role::Client | Role::Admin)
             }
             Plugins | Cluster | Locate(_) => self != Role::Peer,

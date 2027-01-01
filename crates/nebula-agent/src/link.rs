@@ -187,6 +187,7 @@ fn heartbeat(shared: &Shared, current_set: u64) -> (Request, Sent) {
         events: events.iter().map(|(_, event)| event.clone()).collect(),
         held_sets: sets.held_sets,
         refused: sets.refused,
+        load: lock(&shared.load).clone(),
     };
     let sent = Sent {
         events,

@@ -216,6 +216,19 @@ pub struct Build {
 }
 
 impl Build {
+    /// The title of one job, cut as [`Build::titles`] cuts it.
+    pub fn title_of(&self, job: usize) -> String {
+        match &self.work {
+            Some(work) => work
+                .graph
+                .jobs()
+                .get(job)
+                .map(|spec| title(&spec.title))
+                .unwrap_or_default(),
+            None => self.titles.get(job).cloned().unwrap_or_default(),
+        }
+    }
+
     /// The title of each job, cut to [`MAX_TITLE_BYTES`].
     pub fn titles(&self) -> Vec<String> {
         match &self.work {
