@@ -1,5 +1,6 @@
 //! What the page shows, gathered from the cluster. Nothing here changes the
-//! cluster: it asks for its status and its plugin set, and follows builds.
+//! cluster: it asks for its status, what ran on each lane, its plugin set and
+//! the output of a build.
 //!
 //! A cluster forgets finished builds, so what was seen is kept here, with
 //! limits, for as long as this program runs.
@@ -9,17 +10,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nebula_client::Client;
-use nebula_proto::wire::{BuildSummary, ClusterStatus, JobState};
-use nebula_proto::{BuildId, Event, EventKind, LaneKind, Outcome, SetInfo, Step};
+use nebula_proto::wire::{BuildSummary, ClusterStatus, LaneRun};
+use nebula_proto::{BuildId, Event, EventKind, LaneKind, Outcome, SetInfo};
 use serde::Serialize;
 
-/// The most jobs, builds, log lines and compile lines that are kept.
+/// The most lane runs, builds and compile lines that are kept.
 pub const MAX_JOBS: usize = 20_000;
 pub const MAX_BUILDS: usize = 20_000;
+/// The most lines of one build's output that are given.
 const MAX_LOG: usize = 3_000;
+/// How long the next event of a build is waited for before the lines that
+/// came are given.
+const WAIT: Duration = Duration::from_millis(250);
+/// The most askings for lane runs in one pass.
+const PAGES: usize = 10;
 const MAX_COMPILES: usize = 5_000;
-/// How often the cluster is asked for its status. A coordinator keeps 128
-/// finished builds, so a busy cluster must be asked often.
+/// How often the cluster is asked. A coordinator keeps 128 finished builds, so
+/// a busy cluster must be asked often.
 const EVERY: Duration = Duration::from_millis(500);
 
 pub fn now_ns() -> u64 {
@@ -40,30 +47,30 @@ pub struct Build {
     pub seen_ns: u64,
 }
 
-#[derive(Clone, Default, Serialize)]
+/// One job on one lane.
+#[derive(Clone, Serialize)]
 pub struct Job {
     pub rev: u64,
     pub build: String,
     pub job: u32,
+    pub label: String,
     pub title: String,
-    /// The agent that ran it, by name.
-    pub machine: Option<String>,
+    pub machine: String,
     pub gpu: bool,
     pub index: u32,
-    pub start_ns: Option<u64>,
+    pub start_ns: u64,
     /// When its inputs were in and the work began.
     pub run_ns: Option<u64>,
     pub end_ns: Option<u64>,
-    /// "ok", "cached", "failed" or "skipped".
-    pub outcome: Option<&'static str>,
-    pub error: Option<String>,
+    pub failed: bool,
 }
+
+/// Names one run: the cluster tells of it again when it changes.
+pub type RunKey = (String, u32, String, bool, u32, u64);
 
 /// A line a job wrote, or why it failed.
 #[derive(Clone, Serialize)]
 pub struct LogLine {
-    pub seq: u64,
-    pub build: String,
     pub title: String,
     pub text: String,
 }
@@ -85,9 +92,8 @@ pub struct State {
     pub lost: Option<String>,
     pub builds: BTreeMap<String, Build>,
     build_order: VecDeque<String>,
-    pub jobs: BTreeMap<(String, u32), Job>,
-    job_order: VecDeque<(String, u32)>,
-    pub log: VecDeque<LogLine>,
+    pub jobs: BTreeMap<RunKey, Job>,
+    job_order: VecDeque<RunKey>,
     pub compiles: VecDeque<Compile>,
 }
 
@@ -95,19 +101,6 @@ impl State {
     fn next(&mut self) -> u64 {
         self.rev += 1;
         self.rev
-    }
-
-    fn log(&mut self, build: &str, title: &str, text: String) {
-        let seq = self.next();
-        self.log.push_back(LogLine {
-            seq,
-            build: build.to_owned(),
-            title: title.to_owned(),
-            text,
-        });
-        while self.log.len() > MAX_LOG {
-            self.log.pop_front();
-        }
     }
 
     pub fn compile(&mut self, line: serde_json::Value) {
@@ -118,12 +111,12 @@ impl State {
         }
     }
 
-    /// Take in a build as the status lists it. True the first time.
-    fn build(&mut self, summary: &BuildSummary) -> bool {
+    /// Take in a build as the status lists it.
+    fn build(&mut self, summary: &BuildSummary) {
         let id = summary.build.to_string();
         if let Some(known) = self.builds.get(&id) {
             if (known.done, known.failed) == (summary.done, summary.failed) {
-                return false;
+                return;
             }
         }
         let rev = self.next();
@@ -151,13 +144,19 @@ impl State {
                 }
             }
         }
-        new
     }
 
-    /// The record of one job, made on first use.
-    fn job(&mut self, build: &str, job: u32) -> &mut Job {
+    /// Take in one run of the lane history, new or changed.
+    pub fn run(&mut self, run: LaneRun) {
         let rev = self.next();
-        let key = (build.to_owned(), job);
+        let key: RunKey = (
+            run.build.to_string(),
+            run.job.0,
+            run.machine.clone(),
+            run.lane == LaneKind::Gpu,
+            run.index,
+            run.start_ns,
+        );
         if !self.jobs.contains_key(&key) {
             self.job_order.push_back(key.clone());
             while self.job_order.len() > MAX_JOBS {
@@ -166,79 +165,33 @@ impl State {
                 }
             }
         }
-        let record = self.jobs.entry(key).or_insert_with(|| Job {
-            build: build.to_owned(),
-            job,
-            title: format!("job {job}"),
-            ..Job::default()
-        });
-        record.rev = rev;
-        record
+        let job = Job {
+            rev,
+            build: key.0.clone(),
+            job: run.job.0,
+            label: run.label,
+            title: run.title,
+            machine: run.machine,
+            gpu: key.3,
+            index: run.index,
+            start_ns: run.start_ns,
+            run_ns: run.run_ns,
+            end_ns: run.end_ns,
+            failed: run.succeeded == Some(false),
+        };
+        self.jobs.insert(key, job);
     }
 
-    /// Take in one event of `build`. `titles` and `machines` are the build's,
-    /// as its status names them.
-    pub fn event(&mut self, build: &str, event: &Event, titles: &[String], machines: &[String]) {
-        let id = event.job.0;
-        let title = titles.get(id as usize).cloned();
-        let record = self.job(build, id);
-        if let Some(title) = title {
-            record.title = title;
-        }
-        match &event.kind {
-            EventKind::Started {
-                machine,
-                lane,
-                index,
-            } => {
-                record.machine = machines.get(machine.0 as usize).cloned();
-                record.gpu = *lane == LaneKind::Gpu;
-                record.index = *index;
-                record.start_ns = Some(event.at_ns);
-                record.run_ns = None;
-                record.end_ns = None;
-                record.outcome = None;
-                record.error = None;
-            }
-            EventKind::Step(Step::Run) => record.run_ns = Some(event.at_ns),
-            EventKind::Step(_) => {}
-            EventKind::Log(line) => {
-                let title = record.title.clone();
-                let line = line.clone();
-                self.log(build, &title, line);
-            }
-            EventKind::Finished(outcome) => {
-                record.end_ns = Some(event.at_ns);
-                let (word, error) = match outcome {
-                    Outcome::Succeeded => ("ok", None),
-                    Outcome::Cached => ("cached", None),
-                    Outcome::Skipped => ("skipped", None),
-                    Outcome::Failed(why) => ("failed", Some(why.clone())),
-                };
-                record.outcome = Some(word);
-                record.error.clone_from(&error);
-                if let Some(why) = error {
-                    let title = record.title.clone();
-                    self.log(build, &title, why);
-                }
-            }
-        }
-    }
-
-    /// Take in a status; gives the builds not seen before.
-    fn take(&mut self, mut status: ClusterStatus) -> Vec<BuildId> {
+    /// Take in a status.
+    fn take(&mut self, mut status: ClusterStatus) {
         self.lost = None;
         let builds = std::mem::take(&mut status.builds);
         // Oldest first, so that the oldest are dropped first.
-        let new = builds
-            .iter()
-            .rev()
-            .filter(|summary| self.build(summary))
-            .map(|summary| summary.build)
-            .collect();
+        for summary in builds.iter().rev() {
+            self.build(summary);
+        }
         self.next();
         self.status = Some(status);
-        new
     }
 
     fn unreachable(&mut self, why: String) {
@@ -253,74 +206,49 @@ pub fn lock(state: &Shared) -> MutexGuard<'_, State> {
     state.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Follow one build until every event of it was taken in.
-async fn follow(client: Arc<Client>, state: Shared, build: BuildId) {
-    let id = build.to_string();
-    let mut titles = Vec::new();
-    let mut machines = Vec::new();
-    let mut states = Vec::new();
-    if let Ok(status) = client.status(build).await {
-        titles = status.titles;
-        machines = status.machines;
-        states = status.jobs;
-    }
-    let mut events = client.follow(build);
-    let mut failures = 0;
-    loop {
-        match events.next().await {
-            Ok(Some(event)) => {
-                failures = 0;
-                // A machine is numbered when it first takes a job of the build.
-                let unnamed = matches!(
-                    &event.kind,
-                    EventKind::Started { machine, .. } if machine.0 as usize >= machines.len()
-                );
-                if unnamed {
-                    if let Ok(status) = client.status(build).await {
-                        titles = status.titles;
-                        machines = status.machines;
-                    }
-                }
-                lock(&state).event(&id, &event, &titles, &machines);
-            }
-            Ok(None) => break,
-            Err(_) => {
-                failures += 1;
-                if failures > 10 {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
-    // The cluster may have dropped a finished build's events before they were
-    // asked for. Keep what its status said, without times.
-    let mut state = lock(&state);
-    for (job, done) in states.iter().enumerate() {
-        let JobState::Done { outcome, .. } = done else {
-            continue;
+/// The line `event` adds to the output of its build, if any.
+fn line(event: &Event, titles: &[String]) -> Option<LogLine> {
+    let text = match &event.kind {
+        EventKind::Log(text) => text,
+        EventKind::Finished(Outcome::Failed(why)) => why,
+        _ => return None,
+    };
+    let job = event.job.0;
+    Some(LogLine {
+        title: titles
+            .get(job as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("job {job}")),
+        text: text.clone(),
+    })
+}
+
+/// What the jobs of `build` wrote so far.
+pub async fn output(client: &Client, build: BuildId) -> Result<Vec<LogLine>, String> {
+    let titles = client
+        .status(build)
+        .await
+        .map_err(|e| e.to_string())?
+        .titles;
+    let mut follow = client.follow(build);
+    let mut lines = VecDeque::new();
+    while let Ok(next) = tokio::time::timeout(WAIT, follow.next()).await {
+        let Some(event) = next.map_err(|e| e.to_string())? else {
+            break;
         };
-        if state.jobs.contains_key(&(id.clone(), job as u32)) {
-            continue;
+        lines.extend(line(&event, &titles));
+        if lines.len() > MAX_LOG {
+            lines.pop_front();
         }
-        let record = state.job(&id, job as u32);
-        if let Some(title) = titles.get(job) {
-            record.title.clone_from(title);
-        }
-        record.outcome = Some(match outcome {
-            Outcome::Succeeded => "ok",
-            Outcome::Cached => "cached",
-            Outcome::Skipped => "skipped",
-            Outcome::Failed(_) => "failed",
-        });
     }
+    Ok(lines.into())
 }
 
 /// Ask the cluster until the program ends.
-pub async fn collect(client: Client, state: Shared) {
-    let client = Arc::new(client);
+pub async fn collect(client: Arc<Client>, state: Shared) {
     let mut tick = tokio::time::interval(EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut after, mut term) = (0, 0);
     loop {
         tick.tick().await;
         let status = match client.cluster().await {
@@ -330,10 +258,24 @@ pub async fn collect(client: Client, state: Shared) {
                 continue;
             }
         };
+        // A new leader numbers the history from its own start.
+        if status.term != term {
+            (after, term) = (0, status.term);
+        }
         let stale_set = lock(&state).set.number != status.set;
-        let new = lock(&state).take(status);
-        for build in new {
-            tokio::spawn(follow(client.clone(), state.clone(), build));
+        lock(&state).take(status);
+        for _ in 0..PAGES {
+            let Ok((runs, next)) = client.history(after).await else {
+                break;
+            };
+            after = next;
+            if runs.is_empty() {
+                break;
+            }
+            let mut state = lock(&state);
+            for run in runs {
+                state.run(run);
+            }
         }
         if stale_set {
             if let Ok(set) = client.plugins().await {

@@ -2,14 +2,17 @@
 //! nothing else, and only to a `Host` that names this machine, so that a page
 //! of another site cannot read it through a name it points here.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use nebula_client::Client;
+use nebula_proto::BuildId;
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
-use crate::collect::{lock, now_ns, Shared, MAX_BUILDS, MAX_JOBS};
+use crate::collect::{lock, now_ns, output, Shared, MAX_BUILDS, MAX_JOBS};
 
 const HEAD_BYTES: usize = 8 << 10;
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -27,7 +30,7 @@ pub struct Site {
 
 impl Site {
     /// Everything that changed after `since`.
-    pub fn state_json(&self, since: u64) -> String {
+    fn state_json(&self, since: u64) -> String {
         let state = lock(&self.state);
         json!({
             "epoch": self.epoch,
@@ -39,7 +42,6 @@ impl Site {
             "set": state.set,
             "builds": state.builds.values().filter(|b| b.rev > since).collect::<Vec<_>>(),
             "jobs": state.jobs.values().filter(|j| j.rev > since).collect::<Vec<_>>(),
-            "log": state.log.iter().filter(|l| l.seq > since).collect::<Vec<_>>(),
             "compiles": state.compiles.iter().filter(|c| c.seq > since).collect::<Vec<_>>(),
         })
         .to_string()
@@ -92,7 +94,17 @@ impl Site {
         }
     }
 
-    async fn serve_one(&self, mut stream: TcpStream) -> std::io::Result<()> {
+    /// The answer to a request for a build's output, which asks the cluster.
+    async fn log_of(&self, client: &Client, head: &str) -> Option<String> {
+        let target = head.split("\r\n").next()?.split(' ').nth(1)?;
+        let id = target.strip_prefix("/log?build=")?.parse().ok()?;
+        match output(client, BuildId(id)).await {
+            Ok(lines) => Some(json!({ "lines": lines }).to_string()),
+            Err(why) => Some(json!({ "lines": [], "error": why }).to_string()),
+        }
+    }
+
+    async fn serve_one(&self, client: &Client, mut stream: TcpStream) -> std::io::Result<()> {
         let mut head = Vec::new();
         let mut chunk = [0; 1024];
         while !head.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -102,7 +114,14 @@ impl Site {
             }
             head.extend_from_slice(&chunk[..read]);
         }
-        let (status, kind, body) = self.answer(&String::from_utf8_lossy(&head));
+        let head = String::from_utf8_lossy(&head);
+        let (mut status, mut kind, mut body) = self.answer(&head);
+        // Only a request that passed the checks reaches the cluster.
+        if status == "404 Not Found" {
+            if let Some(log) = self.log_of(client, &head).await {
+                (status, kind, body) = ("200 OK", "application/json", log);
+            }
+        }
         let header = format!(
             "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
              Content-Security-Policy: {POLICY}\r\nX-Content-Type-Options: nosniff\r\n\
@@ -114,15 +133,15 @@ impl Site {
         stream.shutdown().await
     }
 
-    pub async fn serve(self, listener: TcpListener) {
+    pub async fn serve(self, client: Arc<Client>, listener: TcpListener) {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             };
-            let site = self.clone();
+            let (site, client) = (self.clone(), client.clone());
             tokio::spawn(async move {
-                let _ = timeout(PATIENCE, site.serve_one(stream)).await;
+                let _ = timeout(PATIENCE, site.serve_one(&client, stream)).await;
             });
         }
     }

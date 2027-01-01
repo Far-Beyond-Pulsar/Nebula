@@ -23,9 +23,9 @@ const ROW = 28, GUTTER = 72, NAMED_PX = 56, JOIN_PX = 24, CHAR_PX = 7.2, NAME_PX
 
 let D = fresh(0);
 function fresh(epoch) {
-  return {epoch, rev:0, now:0, at:0, status:null, set:null, lost:null, builds:new Map(), jobs:new Map(), log:[], compiles:[], colors:new Map(), agents:new Set(), gone:new Set(), limits:{jobs:20000, builds:20000}};
+  return {epoch, rev:0, now:0, at:0, status:null, set:null, lost:null, builds:new Map(), jobs:new Map(), compiles:[], colors:new Map(), agents:new Set(), gone:new Set(), limits:{jobs:20000, builds:20000}};
 }
-let tab = 'overview', span = 1800, zoomEnd = null, picked = null, logBuild = null, closed = new Set(), bars = [], down = false, page = true;
+let tab = 'overview', span = 1800, zoomEnd = null, picked = null, logBuild = null, logLines = null, closed = new Set(), bars = [], down = false, page = true;
 
 const now = () => D.now + (performance.now() - D.at) / 1000;
 const secs = ns => ns == null ? null : ns / 1e9;
@@ -38,10 +38,10 @@ function take(s) {
   D.rev = s.rev; D.now = s.now_ns / 1e9; D.at = performance.now(); D.status = s.status; D.set = s.set; D.lost = s.lost; D.limits = s.limits;
   const trim = (map, max) => { for (const k of map.keys()) { if (map.size <= max) break; map.delete(k); } };
   for (const b of s.builds) D.builds.set(b.id, b);
-  for (const j of s.jobs) D.jobs.set(`${j.build}/${j.job}`, {...j, start:secs(j.start_ns), run:secs(j.run_ns), end:secs(j.end_ns)});
+  for (const j of s.jobs) D.jobs.set(`${j.build}/${j.job}/${j.machine}/${j.gpu}/${j.index}/${j.start_ns}`, {...j, start:secs(j.start_ns), run:secs(j.run_ns), end:secs(j.end_ns)});
   trim(D.builds, s.limits.builds); trim(D.jobs, s.limits.jobs);
-  D.log.push(...s.log); D.log.splice(0, D.log.length - 3000);
-  for (const c of s.compiles) D.compiles.push(c.line);
+  // A build script's trial compile has no crate name.
+  for (const c of s.compiles) D.compiles.push(c.line.crate === '?' ? {...c.line, crate:`${c.line.package} (trial)`} : c.line);
   D.compiles.splice(0, D.compiles.length - 5000);
   if (D.status) {
     const listed = new Set(D.status.agents.map(a => a.name));
@@ -52,7 +52,7 @@ function take(s) {
 
 // Each crate cargo compiles on the cluster is a build of its own, and nothing says which run of cargo asked for it.
 const partOf = label => label.startsWith('rustc ') ? 'Rust compiles' : label;
-const labelOf = j => D.builds.get(j.build)?.label ?? j.title;
+const labelOf = j => j.label || j.title;
 const buildOf = j => partOf(labelOf(j));
 const unitOf = t => (t.includes(': ') ? t.slice(t.indexOf(': ') + 2) : t.replace(/^rustc /, '')) || t;
 function colorOf(build) {
@@ -66,7 +66,7 @@ function together(list) {
   const groups = new Map();
   for (const a of [...list].sort((x, y) => x.name.localeCompare(y.name, undefined, {numeric:true}))) {
     const stem = a.name.match(/^(.+)[-_]\d+$/)?.[1];
-    const key = stem ? `${stem}|${a.os}|${a.arch}|${a.memory_bytes}` : a.name;
+    const key = stem ? `${stem}|${a.os}|${a.arch}|${a.memory_bytes}|${a.load.disk_total_bytes}|${a.load.core_percent.length}` : a.name;
     if (!groups.has(key)) groups.set(key, {key, stem:stem ?? a.name, agents:[]});
     groups.get(key).agents.push(a);
   }
@@ -118,7 +118,6 @@ function overview() {
 function byLane() {
   const m = new Map();
   for (const j of D.jobs.values()) {
-    if (j.start == null || !j.machine) continue;
     const key = `${j.machine}|${j.gpu ? 'g' : 'c'}${j.index}`;
     if (!m.has(key)) m.set(key, []);
     m.get(key).push(j);
@@ -150,6 +149,13 @@ function names(jobs, room) {
   }
   return said;
 }
+const HEAT = ['#1f28de','#67e8f0','#70e650','#f0e45a','#e0392b'];
+const heat = load => { const x = Math.max(0, Math.min(100, load)) / 25, i = Math.min(3, Math.floor(x)); return mix(HEAT[i], HEAT[i + 1], x - i); };
+// An agent tells of every card of its machine, also of those it gives no lane.
+function gpuLoad(a, i) {
+  const name = a.gpus[i].name, nth = a.gpus.slice(0, i).filter(g => g.name === name).length;
+  return a.load.gpus.filter(g => g.name === name)[nth]?.busy_percent;
+}
 const ink = hex => { const [r, g, b] = [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255).map(v => v <= .04 ? v / 12.9 : ((v + .055) / 1.055) ** 2.4); return .2126 * r + .7152 * g + .0722 * b > .18 ? '#000' : '#fff'; };
 const mix = (a, b, t) => '#' + [1, 3, 5].map(i => Math.round(parseInt(a.slice(i, i + 2), 16) * (1 - t) + parseInt(b.slice(i, i + 2), 16) * t).toString(16).padStart(2, '0')).join('');
 
@@ -161,20 +167,20 @@ function told(b, place, t) {
     lines.push(place);
     let said = took(j) + (j.end == null ? ' so far' : '');
     if (j.run != null && j.run - j.start > .1) said += `, ${dur(j.run - j.start)} of it fetching inputs`;
-    if (j.outcome === 'failed') said += ' · failed';
+    if (j.failed) said += ' · failed';
     lines.push(said);
     if (j.kept) lines.push(`Kept on this machine: ${j.kept}`);
     return lines.join('\n');
   }
   const longest = [...b.jobs].sort((x, y) => (y.end - y.start) - (x.end - x.start));
-  return [`${b.jobs.length} jobs on ${place}`, ...longest.slice(0, 12).map(j => `${unitOf(j.title)} · ${took(j)}${j.outcome === 'failed' ? ' · failed' : ''}`), ...(b.jobs.length > 12 ? [`and ${b.jobs.length - 12} more`] : []), 'Click to zoom in.'].join('\n');
+  return [`${b.jobs.length} jobs on ${place}`, ...longest.slice(0, 12).map(j => `${unitOf(j.title)} · ${took(j)}${j.failed ? ' · failed' : ''}`), ...(b.jobs.length > 12 ? [`and ${b.jobs.length - 12} more`] : []), 'Click to zoom in.'].join('\n');
 }
 
 function track(jobs, place, width) {
   const [from, to] = window_(), t = now(), pc = s => (Math.min(to, Math.max(from, s)) - from) / span * 100;
   return barsOf(jobs.filter(j => (j.end ?? t) >= from && j.start <= to), width, t).map(b => {
     const j = b.named, shared = b.jobs.length > 1, left = pc(b.start), wide = pc(b.end) - left, room = wide / 100 * width;
-    const colorFor = x => x.outcome === 'failed' ? '#ef4444' : colorOf(x.here ? 'Rust compiles' : buildOf(x));
+    const colorFor = x => x.failed ? '#ef4444' : colorOf(x.here ? 'Rust compiles' : buildOf(x));
     const solid = colorFor(j), fill = shared ? mix('#0a0a0a', solid, .45) : solid;
     let inner = '';
     if (!shared && j.run != null) {
@@ -193,7 +199,7 @@ function panel(key, name, note, state, rows, width) {
   const open = !closed.has(key), [from] = window_();
   const head = `<div class="line head" data-panel="${esc(key)}"><span>${open ? '▾' : '▸'}</span><span class="grow">${esc(name)}</span><span class="xs mono mut">${esc(note)}</span>${state}</div>`;
   if (!open) return `<div class="machine">${head}</div>`;
-  const lanes = rows.map((r, i) => `<div class="lane${i % 2 ? ' stripe' : ''}"><span class="num" title="${esc(r.title)}">${r.tag}</span><span class="track">${track(r.jobs, r.place, width)}</span></div>`).join('');
+  const lanes = rows.map((r, i) => `<div class="lane${i % 2 ? ' stripe' : ''}"><span class="num"${r.load == null ? '' : ` style="background:${heat(r.load)};color:${ink(heat(r.load))}"`} title="${esc(r.title)}">${r.tag}</span><span class="track">${track(r.jobs, r.place, width)}</span></div>`).join('');
   const t = now(), axis = [0, 1, 2, 3, 4].map(i => `<span>${ago(Math.max(0, t - (from + span * i / 4)))}</span>`).join('');
   return `<div class="machine">${head}${lanes}<div class="lane axis"><span class="num none"></span><span class="track xs mono mut">${axis}</span></div></div>`;
 }
@@ -210,27 +216,32 @@ function lanes() {
     const rows = [], gpus = g.agents.reduce((a, x) => a + x.gpus.length, 0);
     for (const gpu of [false, true]) {
       let number = 0;
-      for (const a of g.agents) for (let i = 0; i < (gpu ? a.gpus.length : a.cpu_lanes); i++, number++)
-        rows.push({tag:gpu ? (gpus === 1 ? 'GPU' : `GPU${number}`) : String(number).padStart(2, '0'), title:`${a.name} · ${gpu ? 'GPU' : 'CPU'} lane ${i + 1}\nHow busy the ${gpu ? 'card' : 'core'} is, is not reported by this cluster.`, place:`${a.name} · ${gpu ? 'GPU' : 'CPU'} lane ${i + 1}`, jobs:map.get(`${a.name}|${gpu ? 'g' : 'c'}${i}`) ?? []});
+      for (const a of g.agents) for (let i = 0; i < (gpu ? a.gpus.length : a.cpu_lanes); i++, number++) {
+        const place = `${a.name} · ${gpu ? 'GPU' : 'CPU'} lane ${i + 1}`, tag = gpu ? (gpus === 1 ? 'GPU' : `GPU${number}`) : String(number).padStart(2, '0');
+        // Each agent tells the load of the whole machine.
+        const load = gpu ? gpuLoad(a, i) : g.agents[0].load.core_percent[number];
+        const said = load == null ? (gpu ? 'How busy the card is, is not known.' : 'The machine has no core of this number.') : gpu ? `The graphics card is ${load}% busy.` : `Core ${tag} of the machine is ${load}% busy. Jobs are not tied to a core.`;
+        rows.push({tag, load, title:`${place}\n${said}`, place, jobs:map.get(`${a.name}|${gpu ? 'g' : 'c'}${i}`) ?? []});
+      }
     }
     const running = g.agents.reduce((a, x) => a + x.running, 0), slots = g.agents.reduce((a, x) => a + lanesOf(x), 0);
     const worst = g.agents.find(a => !a.alive) ?? g.agents.find(a => a.paused) ?? g.agents[0];
     panels.push(panel(g.key, g.name, `${running}/${slots} lanes busy${gpus ? ` · ${gpus} GPU lane${gpus > 1 ? 's' : ''}` : ''}`, agentState(worst), rows, width));
   }
-  const inView = new Set([...D.jobs.values()].filter(j => j.start != null && (j.end ?? t) >= from).map(buildOf));
+  const inView = new Set([...D.jobs.values()].filter(j => (j.end ?? t) >= from).map(buildOf));
   if (here.length) inView.add('Rust compiles');
   const legend = [...inView].map(b => `<button data-pick="${esc(b)}" aria-pressed="${picked === b}" title="${picked === b ? 'Show every build alike' : 'Point this build out'}"><i class="sw" style="--c:${colorOf(b)}"></i>${esc(b)}</button>`).join('');
   let spread = '';
   if (picked) {
     const count = new Map(), kept = new Map(), add = (m, k) => m.set(k, (m.get(k) ?? 0) + 1);
     const groups = together(agents());
-    for (const j of D.jobs.values()) if (j.machine && buildOf(j) === picked) add(count, groups.find(g => g.agents.some(a => a.name === j.machine))?.stem ?? j.machine);
+    for (const j of D.jobs.values()) if (buildOf(j) === picked) add(count, groups.find(g => g.agents.some(a => a.name === j.machine))?.stem ?? j.machine);
     if (picked === 'Rust compiles') for (const j of hereJobs()) { add(count, 'This machine'); add(kept, j.kept); }
     const listed = m => [...m].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${esc(k)} ${n}`).join(' · ');
     spread = `<div class="bar header xs"><b>${esc(picked)}</b><span>${listed(count)}</span>${kept.size ? `<span class="mut grow">Kept on this machine: ${listed(kept)}</span>` : ''}</div>`;
   }
-  const key = `<span class="legend">Core idle ${[0, .25, .5, .75, 1].map((_, i) => `<i style="--c:${['#1f28de','#67e8f0','#70e650','#f0e45a','#e0392b'][i]}"></i>`).join('')} full</span>`;
-  return `<div class="bar header"><span>Window</span>${SPANS.map(([l, v]) => `<button data-span="${v}" aria-pressed="${!zoomEnd && span === v}">${l}</button>`).join('')}<span class="divider"></span>${key}<span class="xs missing">Core load is not reported by this cluster yet.</span><span class="sp"></span><span class="xs mut">${zoomEnd ? `Zoomed in, ending ${ago(Math.max(0, t - zoomEnd))}. Choose a window to follow the builds again.` : ''}</span></div>
+  const key = `<span class="legend">Core idle ${HEAT.map(c => `<i style="--c:${c}"></i>`).join('')} full</span>`;
+  return `<div class="bar header"><span>Window</span>${SPANS.map(([l, v]) => `<button data-span="${v}" aria-pressed="${!zoomEnd && span === v}">${l}</button>`).join('')}<span class="divider"></span>${key}<span class="sp"></span><span class="xs mut">${zoomEnd ? `Zoomed in, ending ${ago(Math.max(0, t - zoomEnd))}. Choose a window to follow the builds again.` : ''}</span></div>
     <div class="bar header xs mut">${legend}<span>Outlined: running</span><span>Grey: fetching inputs</span><span>Pale: short jobs together, click to zoom in</span><span class="err">Red: failed</span></div>${spread}
     ${panels.join('') || empty('No agents', "Start an agent and give it the coordinators' addresses.")}`;
 }
@@ -276,8 +287,11 @@ function alertsPage() {
 
 function logPage() {
   if (!logBuild) return empty('No build chosen', 'Choose a build under Overview to read its output.');
-  const lines = D.log.filter(l => l.build === logBuild);
-  return `<div class="bar header"><h2>${esc(D.builds.get(logBuild)?.label ?? logBuild)}</h2></div>${lines.length ? `<div class="log">${lines.map(l => `<div style="grid-template-columns:200px 1fr"><span class="mut">${esc(l.title)}</span><span>${esc(l.text)}</span></div>`).join('')}</div>` : empty('No output', "Lines that the build's jobs write are listed here.")}`;
+  const head = `<div class="bar header"><h2>${esc(D.builds.get(logBuild)?.label ?? logBuild)}</h2></div>`;
+  if (logLines?.build !== logBuild) return head + empty('Reading…', '');
+  if (logLines.error) return head + empty('The output could not be read', logLines.error);
+  const lines = logLines.lines;
+  return head + (lines.length ? `<div class="log">${lines.map(l => `<div style="grid-template-columns:200px 1fr"><span class="mut">${esc(l.title)}</span><span>${esc(l.text)}</span></div>`).join('')}</div>` : empty('No output', "Lines that the build's jobs write are listed here."));
 }
 
 /* ---------------- drawing and input ---------------- */
@@ -301,7 +315,7 @@ function render() {
   set('#banner', !page ? '<div class="banner err">nebula-web does not answer: this is what it last said.</div>' : D.lost && D.status && tab !== 'alerts' ? '<div class="banner err">No contact with the cluster: this is what it last said.</div>' : '');
   set('#view', !D.status && tab !== 'alerts' ? empty(D.lost ? 'No contact with the cluster' : 'Connecting…', D.lost ?? '') : VIEWS[tab]());
   const s = D.status;
-  set('#status', s ? `<span>${s.cell ? `Cell ${esc(s.cell)}` : s.cells.length ? 'Root of the cells' : 'Cluster'}</span><span>Leader ${esc(s.leader ?? 'none')}</span><span>Term ${s.term}</span><span>Plugin set ${s.set}</span><span class="sp"></span><span>Seen since this page's server started</span>` : '<span>Cluster</span>');
+  set('#status', s ? `<span>${s.cell ? `Cell ${esc(s.cell)}` : s.cells.length ? 'Root of the cells' : 'Cluster'}</span><span>Leader ${esc(s.leader ?? 'none')}</span><span>Term ${s.term}</span><span>Plugin set ${s.set}</span>` : '<span>Cluster</span>');
   tooltip();
 }
 addEventListener('click', e => {
@@ -333,6 +347,10 @@ async function poll() {
     const s = await answer.json();
     // A restarted server counts from nothing again.
     if (D.epoch && s.epoch !== D.epoch) { D = fresh(0); } else take(s);
+    if (tab === 'log' && logBuild) {
+      const build = logBuild, log = await fetch(`/log?build=${encodeURIComponent(build)}`);
+      if (log.ok) logLines = {...await log.json(), build};
+    }
     page = true;
   } catch { page = false; }
   render();

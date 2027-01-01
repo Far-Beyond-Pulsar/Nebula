@@ -11,6 +11,7 @@ mod report;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -76,7 +77,8 @@ async fn run(cli: Cli) -> Result<(), String> {
         .map_err(|e| format!("no contact with the cluster: {e}"))?;
 
     let state = collect::Shared::default();
-    tokio::spawn(collect::collect(client, state.clone()));
+    let client = Arc::new(client);
+    tokio::spawn(collect::collect(client.clone(), state.clone()));
     if let Some(path) = cli.report {
         tokio::spawn(report::tail(path, state.clone()));
     }
@@ -86,7 +88,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         port,
         epoch: collect::now_ns(),
     };
-    site.serve(listener).await;
+    site.serve(client, listener).await;
     Ok(())
 }
 

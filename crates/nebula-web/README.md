@@ -17,6 +17,6 @@ Open <http://127.0.0.1:7480/>. It listens on 127.0.0.1 only and answers `GET` on
 | `--report` | The file `nebula-rustc` writes (`NEBULA_RUSTC_REPORT`), to show the compiles that stayed on this machine |
 | `--port` | The port, by default 7480 |
 
-The program keeps what it has seen since it started (a cluster forgets finished builds), up to 20,000 jobs, and
-writes nothing to disk. Numbered agents with the same hardware (`windows-1`, `windows-2`) are shown as one machine.
+The lanes come from the cluster's lane history, so a page opened during a build shows what ran before. The program
+keeps up to 20,000 of those runs, and writes nothing to disk. It needs a cluster of the same protocol (6). Numbered agents with the same hardware (`windows-1`, `windows-2`) are shown as one machine.
 What the cluster does not report is said to be missing on the page.
