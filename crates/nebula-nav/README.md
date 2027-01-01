@@ -14,7 +14,7 @@ Every game engine with characters that navigate a level has a navmesh. It is one
 
 ## How the bake works in practice
 
-The pipeline follows the same voxelisation + region-growing approach as Recast Navigation (used by Unreal Engine's NavMesh system, Unity's NavMesh, and many others), implemented here in pure Rust with `rayon` parallelism.
+The pipeline follows the same voxelisation + region-growing approach as Recast Navigation (used by common game-engine navigation-mesh systems, Unity's NavMesh, and many others), implemented here in pure Rust with `rayon` parallelism.
 
 ### Step 1 — Voxelisation
 

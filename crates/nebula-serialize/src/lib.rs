@@ -16,17 +16,18 @@ pub mod chunk;
 pub mod json_meta;
 
 pub use binary::NebulaBinarySerializer;
+pub use chunk::{ChunkError, ChunkTag};
 pub use json_meta::NebulaJsonSerializer;
-pub use chunk::{ChunkTag, ChunkError};
 
 // ── Compression level ──────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Compression {
     None,
     /// zstd level 1 (fast, ~2× size reduction)
     Fast,
     /// zstd level 9 (balanced)
+    #[default]
     Balanced,
     /// zstd level 19 (maximum, slow)
     Best,
@@ -35,12 +36,10 @@ pub enum Compression {
 impl Compression {
     pub fn zstd_level(self) -> i32 {
         match self {
-            Self::None     => 0,
-            Self::Fast     => 1,
+            Self::None => 0,
+            Self::Fast => 1,
             Self::Balanced => 9,
-            Self::Best     => 19,
+            Self::Best => 19,
         }
     }
 }
-
-impl Default for Compression { fn default() -> Self { Self::Balanced } }

@@ -24,21 +24,26 @@ The baker computes the scene's world-space AABB from all mesh positions (transfo
 
 A 100 m × 50 m × 30 m level with 3 m cells produces a `35 × 18 × 11` grid ≈ 6 930 cells. The bit matrix for this is `6 930 × 6 930` bits ≈ 6 MB — a small, fast-loading asset.
 
-### Step 2 — GPU ray casting
+### Step 2 — Segments between cells (GPU)
 
-A compute shader fires `config.ray_budget` randomly distributed rays from each cell's centre point. For each ray:
+What the set calls hidden is not drawn, so a wrong "hidden" is a missing object. The bake starts from "visible" and calls two cells hidden from each other only when it looked and found every way blocked.
 
-1. The direction is sampled from a uniform sphere distribution (not hemisphere — visibility is symmetric but the test is directional to avoid biases).
-2. The ray is tested against all scene triangles using Möller–Trumbore intersection — the same kernel as the AO and lightmap bakers.
-3. If the ray reaches the centre of any target cell without hitting geometry, the corresponding bit is set atomically in the output buffer.
+For each pair of cells, a compute shader tries segments from a random point in the one to a random point in the other:
 
-Each cell is one thread; the thread fires all `ray_budget` rays for its cell independently. The dispatch is `⌈cell_count / 64⌉` workgroups (1-D, 64 threads per workgroup).
+1. The first open segment settles the pair: they may see each other. Most pairs that do take one or two.
+2. When all `config.ray_budget` segments are blocked, the pair is hidden.
+3. Only opaque triangles strictly between the two cells block. A cell's own content never hides it, so an object cannot hide itself, and a wall through the camera's cell hides nothing. Materials with `casts_shadows: false` (glass, cut-out leaves, things that move) do not block.
+4. Neighbouring cells, and cells farther apart than `config.max_ray_distance`, count as visible without a test.
+
+Each cell lists the triangles that touch it, and a segment walks the grid, so it tests the triangles near it and not the whole scene. Seeing goes both ways, so each pair is looked at once. The work is split into submissions short enough for a slow GPU.
 
 ### Step 3 — Conservative dilation (optional)
 
-After the GPU pass, an optional CPU pass expands the visible set by one cell in each of the six axis-aligned directions. Any cell visible from a neighbour of A is also marked visible from A.
+A CPU pass then expands the set by one cell along each axis at both ends: a cell also sees what its six neighbours see, and the neighbours of what it sees. A pair stays hidden only when all the pairs around it were found hidden, which is 49 times the segments of one pair.
 
-This eliminates **false negatives** — cases where a valid line of sight was missed because no ray happened to thread through a narrow gap. The PVS grows slightly larger (a few percent of bits may flip from `0` to `1`), but the guarantee becomes: **nothing that is truly visible will ever be culled**. Over-culling (drawing something that cannot actually be seen) is wasted GPU work; under-culling (not drawing something that *can* be seen, causing pop-in) is a visual artefact and typically unacceptable.
+A cell is one place, whatever is inside it. A floor thinner than a cell shares its cell with the space under it, and cells may see each other through that space or through the inside of a slab. The set then draws more than needed, never less; smaller cells hide more.
+
+The segments are samples, so a gap much narrower than a cell can still be missed; a larger `ray_budget` finds narrower ones. Drawing something that cannot be seen only costs time; leaving out something that can be seen is a visible error.
 
 ### Step 4 — Bit packing
 
@@ -51,16 +56,15 @@ The binary visibility matrix is stored as a flat `Vec<u64>` with `cell_count × 
 ```rust
 let config = PvsConfig {
     cell_size:            3.0,   // World units per cell (smaller = finer, more memory)
-    ray_budget:           256,   // Rays per source cell
+    ray_budget:           256,   // Segments tried before two cells count as hidden
     conservative:         true,  // Apply conservative dilation pass
-    visibility_threshold: 1,     // Minimum rays to count as visible
-    max_ray_distance:     500.0, // World units — rays beyond this are treated as misses
+    max_ray_distance:     500.0, // World units; cells farther apart count as visible
 };
 ```
 
 **Presets:**
 
-| Preset | Cell size | Rays | Use case |
+| Preset | Cell size | Segments | Use case |
 |---|---|---|---|
 | `fast()` | 8 m | 32 | Quick preview; large open levels |
 | `default()` | 3 m | 256 | Standard indoor levels |

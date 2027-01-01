@@ -1,26 +1,27 @@
 [package]
 name        = "nebula-probe"
-version.workspace     = true
-edition.workspace     = true
-license.workspace     = true
-authors.workspace     = true
-repository.workspace  = true
+version     = "0.1.0"
+edition     = "2021"
+license     = "MIT OR Apache-2.0"
+authors     = ["Far Beyond Pulsar"]
+repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
 description = "Reflection & irradiance probe baking: cubemap capture, specular pre-filter, SH diffuse"
 
 [dependencies]
-nebula-core      = { workspace = true }
-nebula-gpu       = { workspace = true }
-nebula-serialize = { workspace = true }
-wgpu             = { workspace = true }
-glam             = { workspace = true }
+nebula-core      = { path = "../nebula-core" }
+nebula-gpu       = { path = "../nebula-gpu" }
+nebula-serialize = { path = "../nebula-serialize" }
+wgpu             = { workspace = true, features = ["vulkan", "metal", "dx12", "gles", "webgpu", "wgsl"] }
+glam             = { workspace = true, features = ["serde"] }
 bytemuck         = { workspace = true }
 serde            = { workspace = true }
-thiserror        = { workspace = true }
-log              = { workspace = true }
 serde_json       = { workspace = true }
-bincode          = { workspace = true }
+bincode          = { workspace = true, features = ["default", "serde"] }
 async-trait      = { workspace = true }
 
 [dev-dependencies]
 pollster   = { workspace = true }
 serde_json = { workspace = true }
+
+[lints]
+workspace = true
