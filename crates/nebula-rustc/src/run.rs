@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -20,6 +20,7 @@ use std::time::Duration;
 use nebula_proto::BlobId;
 
 use crate::args::render;
+use crate::gather::plain;
 use crate::manifest::{decode, encode, Answer, Manifest, OutputFile};
 use crate::temp::TempDir;
 use crate::toolchain::{resolve, Toolchain};
@@ -30,9 +31,18 @@ fn under(root: &Path, path: &str) -> io::Result<PathBuf> {
     let mut depth = 0u32;
     for part in Path::new(path).components() {
         match part {
-            Component::Prefix(prefix) => {
-                out.push(prefix.as_os_str().to_string_lossy().replace(':', ""));
-            }
+            // Only the drive or share: pushing `\\?\D`, as a verbatim prefix
+            // would read, starts a new path and leaves the work root.
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => {
+                    out.push(char::from(drive).to_string());
+                }
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                    out.push(server);
+                    out.push(share);
+                }
+                Prefix::Verbatim(name) | Prefix::DeviceNS(name) => out.push(name),
+            },
             Component::RootDir | Component::CurDir => {}
             Component::Normal(name) => {
                 out.push(name);
@@ -68,15 +78,6 @@ fn contains(bytes: &[u8], needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle)
 }
 
-/// `path` without the `\\?\` that `canonicalize` puts on Windows paths, which
-/// the compiler drops from what it writes.
-fn plain(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
-        Some(rest) if cfg!(windows) && !rest.starts_with("UNC\\") => rest.into(),
-        _ => path,
-    }
-}
-
 /// The drive a Windows path under the root was on: [`under`] keeps `C:\a` as
 /// `C\a`, so `\C\` after the root, or `\\C\\` in JSON, reads back as `C:`. Returns
 /// the drive and how many bytes it took.
@@ -88,6 +89,12 @@ fn drive(rest: &[u8]) -> Option<(u8, usize)> {
         }
         _ => None,
     }
+}
+
+/// Say what was being done with which file: "the system cannot find the path"
+/// alone names neither.
+fn at<T>(what: &str, path: &Path, done: io::Result<T>) -> io::Result<T> {
+    done.map_err(|e| io::Error::new(e.kind(), format!("{what} {}: {e}", path.display())))
 }
 
 /// Take the root off every path written in `bytes`, also where JSON has doubled
@@ -166,12 +173,18 @@ fn compile(
     cancelled: &AtomicBool,
     log: &dyn Fn(&str),
 ) -> io::Result<()> {
-    let manifest: Manifest = decode(&std::fs::read(input)?)?;
+    let manifest: Manifest = decode(&at("reading", input, std::fs::read(input))?)?;
     let parent = output.parent().filter(|p| !p.as_os_str().is_empty());
-    let temp = TempDir::new(parent.unwrap_or(Path::new(".")))?;
+    let work = parent.unwrap_or(Path::new("."));
+    let temp = at("making a work folder in", work, TempDir::new(work))?;
     // The compiler names files by their real paths.
-    let root = plain(temp.path().canonicalize()?).join("root");
-    let rustc = resolve(Path::new("rustc"), temp.path())?;
+    let real = at("resolving", temp.path(), temp.path().canonicalize())?;
+    let root = plain(real).join("root");
+    let rustc = at(
+        "finding rustc from",
+        temp.path(),
+        resolve(Path::new("rustc"), temp.path()),
+    )?;
     let here = Toolchain::of(&rustc)?;
     if here.commit_hash != manifest.commit_hash {
         return Err(io::Error::other(format!(
@@ -181,15 +194,17 @@ fn compile(
     }
 
     for dir in &manifest.dirs {
-        std::fs::create_dir_all(under(&root, dir)?)?;
+        let dir = under(&root, dir)?;
+        at("creating", &dir, std::fs::create_dir_all(&dir))?;
     }
     let mut given = BTreeSet::new();
     for file in &manifest.files {
         let to = under(&root, &file.path)?;
         if let Some(parent) = to.parent() {
-            std::fs::create_dir_all(parent)?;
+            at("creating", parent, std::fs::create_dir_all(parent))?;
         }
-        std::fs::copy(fetch_blob(file.blob).map_err(io::Error::other)?, &to)?;
+        let blob = fetch_blob(file.blob).map_err(io::Error::other)?;
+        at("writing", &to, std::fs::copy(&blob, &to))?;
         given.insert(to);
     }
     log(&format!("{} input files", manifest.files.len()));
@@ -210,8 +225,9 @@ fn compile(
     // caller's own remappings win.
     command
         .arg(format!("--remap-path-prefix={root_text}=/"))
-        .args(args)
-        .current_dir(under(&root, &manifest.cwd)?);
+        .args(args);
+    let cwd = under(&root, &manifest.cwd)?;
+    command.current_dir(&cwd);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
@@ -233,12 +249,17 @@ fn compile(
             None => command.env_remove(name),
         };
     }
-    let (code, stdout, stderr) = watched(&mut command, temp.path(), cancelled)?;
+    let (code, stdout, stderr) = at(
+        "running rustc in",
+        &cwd,
+        watched(&mut command, temp.path(), cancelled),
+    )?;
 
     let mut files = Vec::new();
     if code == 0 {
         let mut written = BTreeSet::new();
-        for entry in std::fs::read_dir(under(&root, &manifest.out_dir)?)? {
+        let out_dir = under(&root, &manifest.out_dir)?;
+        for entry in at("listing", &out_dir, std::fs::read_dir(&out_dir))? {
             let path = entry?.path();
             if path.is_file() && !given.contains(&path) {
                 written.insert((path, manifest.out_dir.as_str()));
@@ -259,7 +280,7 @@ fn compile(
             }
         }
         for (path, here) in wanted {
-            let mut bytes = std::fs::read(here)?;
+            let mut bytes = at("reading", &here, std::fs::read(&here))?;
             if path.ends_with(".d") {
                 bytes = without_root(&bytes, &root_text);
             } else if contains(&bytes, root_text.as_bytes()) {
@@ -277,7 +298,7 @@ fn compile(
         files,
     };
     log(&format!("rustc exited with {}", answer.code));
-    std::fs::write(output, encode(&answer)?)
+    at("writing", output, std::fs::write(output, encode(&answer)?))
 }
 
 #[cfg(test)]
@@ -297,6 +318,15 @@ mod tests {
     fn the_root_is_taken_off() {
         let text = without_root(b"/w/root/home/a: /w/root/home/b", "/w/root");
         assert_eq!(text, b"/home/a: /home/b");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_verbatim_path_stays_under_the_root() {
+        let root = Path::new(r"D:\w\root");
+        let kept = under(root, r"\\?\C:\t\deps\liba.rmeta").unwrap();
+        assert_eq!(kept, Path::new(r"D:\w\root\C\t\deps\liba.rmeta"));
+        assert_eq!(under(root, r"C:\a").unwrap(), Path::new(r"D:\w\root\C\a"));
     }
 
     #[test]

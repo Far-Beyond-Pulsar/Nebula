@@ -27,12 +27,22 @@ pub(crate) fn skipped_dir(path: &Path) -> bool {
 
 /// `path` as an absolute path, read from `cwd`.
 pub fn absolute(cwd: &Path, path: &str) -> PathBuf {
-    let joined = cwd.join(path);
+    let joined = plain(cwd.join(path));
     // Dropping "." keeps one file under one name.
     joined
         .components()
         .filter(|c| *c != Component::CurDir)
         .collect()
+}
+
+/// `path` without the `\\?\` that Windows puts on a canonical path. The compiler
+/// names the libraries it reads that way in dep-info, and `canonicalize` does
+/// for folders.
+pub fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if cfg!(windows) && !rest.starts_with("UNC\\") => rest.into(),
+        _ => path,
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]

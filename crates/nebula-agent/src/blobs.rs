@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nebula_net::{Cluster, Conn, Handler, Key};
+use nebula_net::{Cluster, Conn, Handler, Key, Peers};
 use nebula_proto::wire::{Request, Response, Role};
 use nebula_proto::BlobId;
 
@@ -74,7 +74,7 @@ fn here(message: impl ToString) -> Unfetched {
 /// Brings blobs from other agents into the store.
 pub(crate) struct Fetcher {
     store: Arc<Store>,
-    key: Key,
+    peers: Peers,
     own_address: String,
     /// One fetch of a blob at a time.
     under_way: Mutex<HashMap<BlobId, Arc<tokio::sync::Mutex<()>>>>,
@@ -84,7 +84,7 @@ impl Fetcher {
     pub fn new(store: Arc<Store>, key: Key, own_address: String) -> Self {
         Self {
             store,
-            key,
+            peers: Peers::new(Role::Agent, key),
             own_address,
             under_way: Mutex::default(),
         }
@@ -162,23 +162,30 @@ impl Fetcher {
     }
 
     async fn download(&self, address: &str, blob: BlobId) -> Result<PathBuf, Unfetched> {
-        let temp = self.store.temp_path();
-        let result = self.download_to(address, blob, &temp).await;
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
+        loop {
+            let (conn, reused) = self.peers.take(address).await.map_err(away)?;
+            let temp = self.store.temp_path();
+            match self.download_to(conn, address, blob, &temp).await {
+                Ok(path) => return Ok(path),
+                Err(error) => {
+                    let _ = std::fs::remove_file(&temp);
+                    // The kept connection may have died while idle.
+                    if !reused {
+                        return Err(error);
+                    }
+                    self.peers.forget(address);
+                }
+            }
         }
-        result
     }
 
     async fn download_to(
         &self,
+        mut conn: Conn,
         address: &str,
         blob: BlobId,
         temp: &std::path::Path,
     ) -> Result<PathBuf, Unfetched> {
-        let mut conn = Conn::connect(address, Role::Agent, &self.key)
-            .await
-            .map_err(away)?;
         let mut file = std::fs::File::create(temp).map_err(here)?;
         let mut offset = 0;
         loop {
@@ -199,6 +206,7 @@ impl Fetcher {
             }
         }
         drop(file);
+        self.peers.give(address, conn);
         let store = self.store.clone();
         let temp = temp.to_path_buf();
         tokio::task::spawn_blocking(move || {

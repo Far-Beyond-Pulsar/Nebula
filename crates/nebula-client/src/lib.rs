@@ -15,6 +15,7 @@ pub mod blocking;
 mod follow;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub use nebula_net::{sign, Key, Keys};
@@ -88,9 +89,8 @@ pub struct Client {
     submit: Option<Cluster>,
     /// Changes to the cluster, if the administrator key was given.
     admin: Option<Cluster>,
-    /// The role and key that blob connections to agents are made with.
-    blob_role: Role,
-    blob_key: Key,
+    /// The connections that move blobs to and from agents.
+    peers: Arc<nebula_net::Peers>,
     patience: Duration,
 }
 
@@ -126,8 +126,7 @@ impl Client {
         let client = Self {
             submit: cluster(Role::Client),
             admin: cluster(Role::Admin),
-            blob_role,
-            blob_key,
+            peers: Arc::new(nebula_net::Peers::new(blob_role, blob_key)),
             patience,
         };
         client.cluster().await?;
