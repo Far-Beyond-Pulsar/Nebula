@@ -10,11 +10,6 @@ use crate::args::Invocation;
 pub enum Local {
     Query,
     NoSource,
-    BuildScript,
-    /// A crate type that needs a linker, or a proc macro.
-    NeedsLinker(String),
-    Incremental,
-    NativeLibraries,
     /// Something only this machine has or can do.
     ThisMachine(String),
     TooSmall(u64),
@@ -25,10 +20,6 @@ impl fmt::Display for Local {
         match self {
             Local::Query => f.write_str("a query, not a compile"),
             Local::NoSource => f.write_str("no source file"),
-            Local::BuildScript => f.write_str("a build script"),
-            Local::NeedsLinker(kind) => write!(f, "crate type \"{kind}\""),
-            Local::Incremental => f.write_str("incremental"),
-            Local::NativeLibraries => f.write_str("links native libraries"),
             Local::ThisMachine(what) => write!(f, "{what} stays on this machine"),
             Local::TooSmall(bytes) => write!(f, "only {bytes} bytes of source"),
         }
@@ -49,32 +40,8 @@ pub fn decide(i: &Invocation) -> Result<(), Local> {
     if i.query {
         return Err(Local::Query);
     }
-    let input = match i.input.as_deref() {
-        Some("-") | None => return Err(Local::NoSource),
-        Some(input) => input,
-    };
-    if input.ends_with("build.rs")
-        || i.crate_name
-            .as_deref()
-            .is_some_and(|name| name.starts_with("build_script_"))
-    {
-        return Err(Local::BuildScript);
-    }
-    if i.test {
-        return Err(Local::NeedsLinker("test".into()));
-    }
-    // Without a crate type rustc makes a program.
-    if i.crate_types.is_empty() {
-        return Err(Local::NeedsLinker("bin".into()));
-    }
-    if let Some(kind) = i.crate_types.iter().find(|k| *k != "lib" && *k != "rlib") {
-        return Err(Local::NeedsLinker(kind.clone()));
-    }
-    if i.codegen_option("incremental").is_some() {
-        return Err(Local::Incremental);
-    }
-    if i.links_native {
-        return Err(Local::NativeLibraries);
+    if matches!(i.input.as_deref(), Some("-") | None) {
+        return Err(Local::NoSource);
     }
     let local = |what: &str| Err(Local::ThisMachine(what.into()));
     if i.unusual {
@@ -159,32 +126,29 @@ mod tests {
     }
 
     #[test]
-    fn what_cannot_or_should_not_leave_stays() {
+    fn programs_build_scripts_and_macros_are_sent_too() {
+        for extra in [
+            "--crate-type proc-macro",
+            "--crate-type bin",
+            "--crate-type cdylib",
+            "--test",
+            "-C incremental=/i",
+            "-l static=z",
+        ] {
+            assert_eq!(of(&format!("{LIB} {extra}")), Ok(()), "{extra}");
+        }
+        assert_eq!(
+            of("--crate-name build_script_build build.rs --crate-type bin --out-dir /o"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn what_only_this_machine_can_do_stays() {
         let with = |extra: &str| of(&format!("{LIB} {extra}")).unwrap_err();
         assert_eq!(of("-vV"), Err(Local::Query));
         assert_eq!(with("--print=cfg"), Local::Query);
         assert_eq!(of("--crate-type lib --out-dir /o"), Err(Local::NoSource));
-        assert_eq!(
-            of("--crate-name build_script_build build.rs --crate-type bin --out-dir /o"),
-            Err(Local::BuildScript)
-        );
-        assert_eq!(
-            with("--crate-type proc-macro"),
-            Local::NeedsLinker("proc-macro".into())
-        );
-        assert_eq!(with("--test"), Local::NeedsLinker("test".into()));
-        for kind in ["bin", "dylib", "cdylib", "staticlib"] {
-            assert_eq!(
-                with(&format!("--crate-type {kind}")),
-                Local::NeedsLinker(kind.into())
-            );
-        }
-        assert_eq!(
-            of("src/main.rs --out-dir /o"),
-            Err(Local::NeedsLinker("bin".into()))
-        );
-        assert_eq!(with("-C incremental=/i"), Local::Incremental);
-        assert_eq!(with("-l static=z"), Local::NativeLibraries);
         for extra in [
             "-C target-cpu=native",
             "-Cprofile-use=/p",

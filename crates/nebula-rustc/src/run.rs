@@ -20,7 +20,7 @@ use std::time::Duration;
 use nebula_proto::BlobId;
 
 use crate::args::render;
-use crate::gather::plain;
+use crate::gather::{linker, plain};
 use crate::manifest::{decode, encode, Answer, Manifest, OutputFile};
 use crate::temp::TempDir;
 use crate::toolchain::{resolve, Toolchain};
@@ -193,6 +193,14 @@ fn compile(
         )));
     }
 
+    if let Some(wanted) = &manifest.linker {
+        let found = linker();
+        if *wanted != found {
+            return Err(io::Error::other(format!(
+                "this machine links with {found}, not {wanted}"
+            )));
+        }
+    }
     for dir in &manifest.dirs {
         let dir = under(&root, dir)?;
         at("creating", &dir, std::fs::create_dir_all(&dir))?;
@@ -226,6 +234,10 @@ fn compile(
     command
         .arg(format!("--remap-path-prefix={root_text}=/"))
         .args(args);
+    // A program names its debug file by its whole path otherwise.
+    if cfg!(target_env = "msvc") && manifest.linker.is_some() {
+        command.arg("-Clink-arg=/PDBALTPATH:%_PDB%");
+    }
     let cwd = under(&root, &manifest.cwd)?;
     command.current_dir(&cwd);
     for (name, _) in std::env::vars_os() {
@@ -283,7 +295,7 @@ fn compile(
             let mut bytes = at("reading", &here, std::fs::read(&here))?;
             if path.ends_with(".d") {
                 bytes = without_root(&bytes, &root_text);
-            } else if contains(&bytes, root_text.as_bytes()) {
+            } else if !path.ends_with(".pdb") && contains(&bytes, root_text.as_bytes()) {
                 return Err(io::Error::other(format!(
                     "{path} holds a path of this machine's work root"
                 )));

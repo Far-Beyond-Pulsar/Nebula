@@ -45,6 +45,71 @@ pub fn plain(path: PathBuf) -> PathBuf {
     }
 }
 
+fn of_the_system(dir: &Path) -> bool {
+    let text = dir.to_string_lossy();
+    if cfg!(windows) {
+        let text = text.to_ascii_lowercase();
+        text.contains(r"\program files") || text.contains(r":\windows\")
+    } else {
+        ["/usr/", "/lib", "/opt/", "/System/", "/Library/"]
+            .iter()
+            .any(|start| text.starts_with(start))
+    }
+}
+
+/// What the linker and the system's libraries are here, to hold a linked
+/// compile to a machine with the same.
+pub fn linker() -> String {
+    if cfg!(windows) {
+        // The MSVC tools and the Windows SDK that rustc would pick from.
+        let mut found = BTreeSet::new();
+        for programs in ["ProgramFiles", "ProgramFiles(x86)"] {
+            let Some(programs) = std::env::var_os(programs).map(PathBuf::from) else {
+                continue;
+            };
+            let studio = programs.join("Microsoft Visual Studio");
+            for year in names(&studio) {
+                for edition in names(&studio.join(&year)) {
+                    let tools = studio.join(&year).join(edition).join(r"VC\Tools\MSVC");
+                    found.extend(names(&tools).into_iter().map(|v| format!("msvc {v}")));
+                }
+            }
+            let sdk = programs.join(r"Windows Kits\10\Lib");
+            found.extend(names(&sdk).into_iter().map(|v| format!("sdk {v}")));
+        }
+        found.into_iter().collect::<Vec<_>>().join(", ")
+    } else {
+        let first = |program: &str, arg: &str| {
+            Command::new(program)
+                .arg(arg)
+                .output()
+                .ok()
+                .and_then(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .next()
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default()
+        };
+        let library = if cfg!(target_os = "macos") {
+            first("xcrun", "--show-sdk-version")
+        } else {
+            first("ldd", "--version")
+        };
+        format!("{}, {library}", first("cc", "--version"))
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct DepInfo {
     pub files: Vec<String>,
@@ -190,6 +255,14 @@ pub fn gather(
         let path = absolute(cwd, file);
         // The agent has its own copy of the standard library.
         if !path.starts_with(&sysroot) {
+            // A linker needs the code of every crate, and dep-info names only
+            // the metadata of those that are not used directly.
+            if i.links() && path.extension().is_some_and(|e| e == "rmeta") {
+                let code = path.with_extension("rlib");
+                if code.is_file() {
+                    paths.insert(code);
+                }
+            }
             paths.insert(path);
         }
     }
@@ -212,6 +285,21 @@ pub fn gather(
                 dirs.insert(absolute(cwd, path));
             }
         }
+    }
+    // The libraries that native code is linked from. A folder of the system is
+    // on the agent's machine too.
+    for dir in &i.search_dirs {
+        let dir = absolute(cwd, dir);
+        if of_the_system(&dir) || !dir.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.is_file() && !path.starts_with(&out_dir) {
+                paths.insert(path);
+            }
+        }
+        dirs.insert(dir);
     }
     dirs.insert(cwd.to_path_buf());
     dirs.insert(out_dir.clone());
@@ -268,6 +356,7 @@ pub fn gather(
             dirs: dirs.iter().map(|d| text(d)).collect::<io::Result<_>>()?,
             out_dir: text(&out_dir)?,
             emit_paths,
+            linker: i.links().then(linker),
         },
         blobs,
     })
