@@ -229,6 +229,9 @@ pub struct LaneRun {
     pub title: String,
     /// Nanoseconds since the Unix epoch on the leader's clock.
     pub start_ns: u64,
+    /// When it had its inputs and began the work; the time before is spent
+    /// fetching. `None` until then.
+    pub run_ns: Option<u64>,
     /// `None` while it runs.
     pub end_ns: Option<u64>,
     /// `None` while it runs.

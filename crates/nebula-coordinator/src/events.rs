@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use nebula_proto::wire::LaneRun;
-use nebula_proto::{BuildId, Event, EventKind, JobId, MachineId};
+use nebula_proto::{BuildId, Event, EventKind, JobId, MachineId, Step};
 use serde::{Deserialize, Serialize};
 
 use crate::sched::{Scheduler, Tick};
@@ -62,11 +62,19 @@ impl History {
                     label: built.label.clone(),
                     title: built.title_of(event.job.0 as usize),
                     start_ns: event.at_ns,
+                    run_ns: None,
                     end_ns: None,
                     succeeded: None,
                 };
                 let revision = self.put(term, run);
                 self.open.insert(key, revision);
+            }
+            EventKind::Step(Step::Run) => {
+                if let Some(mut run) = self.open.remove(&key).and_then(|r| self.runs.remove(&r)) {
+                    run.run_ns = Some(event.at_ns);
+                    let revision = self.put(term, run);
+                    self.open.insert(key, revision);
+                }
             }
             EventKind::Finished(outcome) => {
                 self.end(key, term, event.at_ns, outcome.is_success());
@@ -569,6 +577,17 @@ mod tests {
         follower.mirror(batch.clone(), &state, 2);
         follower.mirror(batch, &state, 3);
         assert_eq!(follower.history.after(0).0, leader.history.after(0).0);
+
+        // The work beginning changes the run that is still open.
+        let step = Event {
+            seq: 1,
+            at_ns: 25,
+            job: changed[1].job,
+            kind: EventKind::Step(Step::Run),
+        };
+        let (_, next) = leader.history.after(0);
+        leader.history.note(build, &step, &[], &state);
+        assert_eq!(leader.history.after(next).0[0].run_ns, Some(25));
     }
 
     #[test]
