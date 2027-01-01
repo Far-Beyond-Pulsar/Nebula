@@ -213,7 +213,6 @@ impl Cell {
             events: Vec::new(),
             held_sets: Vec::new(),
             refused: Vec::new(),
-            load: Default::default(),
         };
         if !self.scheduler.heartbeat(now, &beat, &self.state) {
             machine.registered = false;

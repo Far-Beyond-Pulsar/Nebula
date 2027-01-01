@@ -23,8 +23,8 @@ pub use nebula_proto as proto;
 
 use nebula_net::Cluster;
 use nebula_proto::wire::{
-    BuildStatus, CheckAnswer, ClusterStatus, LaneRun, Request, Requirements, Response, Role,
-    Submission, Verdict,
+    BuildStatus, CheckAnswer, ClusterStatus, Request, Requirements, Response, Role, Submission,
+    Verdict,
 };
 use nebula_proto::{BlobId, BuildId, BuilderRef, SetInfo};
 
@@ -219,15 +219,6 @@ impl Client {
     }
 
     /// The coordinators, agents and builds of the cluster.
-    /// What ran on the lanes, from revision `after` on (0 for all that is
-    /// kept), and the revision to ask after next.
-    pub async fn history(&self, after: u64) -> Result<(Vec<LaneRun>, u64), Error> {
-        match self.ask(&Request::History { after }).await? {
-            Response::History { runs, next } => Ok((runs, next)),
-            _ => Err(Error::Unexpected("History")),
-        }
-    }
-
     pub async fn cluster(&self) -> Result<ClusterStatus, Error> {
         match self.ask(&Request::Cluster).await? {
             Response::Cluster(status) => Ok(*status),

@@ -11,7 +11,6 @@ mod builtin;
 mod host;
 mod jobs;
 mod link;
-mod load;
 mod machine;
 mod sets;
 mod store;
@@ -25,7 +24,6 @@ use std::time::Duration;
 
 use nebula_net::sign::Public;
 use nebula_net::{Cluster, Keys};
-use nebula_proto::wire::MachineLoad;
 use nebula_proto::wire::{Gpu, Role};
 use tokio::net::TcpListener;
 
@@ -121,8 +119,6 @@ struct Shared {
     /// Names job folders.
     next_job: AtomicU64,
     toolchains: Vec<String>,
-    /// The machine's load as last measured.
-    load: Arc<Mutex<MachineLoad>>,
 }
 
 /// A lock that a panic elsewhere does not break.
@@ -168,9 +164,7 @@ pub async fn run(mut config: Config, stop: impl Future<Output = ()>) -> Result<(
         Some(_) => Some(hosts.probe(sets.empty_dir()).await.map_err(Error::Host)?),
         None => None,
     };
-    let load = load::watch(&config.data_dir);
     let shared = Arc::new(Shared {
-        load,
         cluster: Cluster::new(
             config.coordinators.clone(),
             Role::Agent,

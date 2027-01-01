@@ -442,8 +442,7 @@ impl Node {
                 let taken = term >= current && !leader && follows;
                 if taken {
                     let now = self.now();
-                    let state = self.state();
-                    lock(&self.core).events.mirror(builds, &state, now);
+                    lock(&self.core).events.mirror(builds, now);
                 }
                 PeerReply::Events {
                     boot: self.boot,
@@ -861,11 +860,6 @@ impl Node {
             } => self.check_build(builders, requirements).await,
             Request::Locate(blobs) => Ok(Response::Located(self.locate(blobs).await?)),
             Request::Cluster => self.cluster(),
-            Request::History { after } => {
-                drop(self.session()?);
-                let (runs, next) = lock(&self.core).events.history.after(after);
-                Ok(Response::History { runs, next })
-            }
             Request::ChangePlugins(change) => {
                 let large = matches!(&change, PluginChange::Put(entry)
                     if encoded_size(entry) > MAX_SUBMISSION_BYTES);
