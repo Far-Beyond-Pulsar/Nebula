@@ -1595,6 +1595,8 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "nebula-agent",
+ "nebula-client",
+ "nebula-coordinator",
  "nebula-net",
  "nebula-proto",
  "serde",

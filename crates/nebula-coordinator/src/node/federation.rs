@@ -28,6 +28,8 @@ const BORROW_EVERY: Duration = Duration::from_millis(200);
 const ASKED_BLOBS: usize = 4096;
 /// How long a cell that refused a loan is not asked again.
 const AVOID_MS: u64 = 10_000;
+/// How long a finished loan is kept once its owner has what it needs.
+const LINGER: Duration = Duration::from_secs(5);
 /// The longest a change of the plugin set waits for the cells to take it.
 const FOLLOW_PATIENCE: Duration = Duration::from_secs(5);
 
@@ -226,13 +228,20 @@ impl Node {
         }
     }
 
-    /// Go on if a request about `build` is to be answered here.
-    pub(super) async fn route(&self, build: BuildId) -> Result<(), Response> {
+    /// Go on if a request about `build` is to be answered here. `read` is for
+    /// one that only asks: a loan held here can be watched here, and not
+    /// changed.
+    pub(super) async fn route(&self, build: BuildId, read: bool) -> Result<(), Response> {
         if self.config.place == Place::Alone {
             return Ok(());
         }
         drop(self.session()?);
-        if self.state().builds.get(&build).is_some_and(|b| !b.lent) {
+        if self
+            .state()
+            .builds
+            .get(&build)
+            .is_some_and(|b| read || !b.lent)
+        {
             return Ok(());
         }
         let owned = if self.config.place == Place::Root {
@@ -372,8 +381,25 @@ impl Node {
                 }
             },
             CellRequest::Forget(build) => {
-                if self.state().builds.get(&build).is_some_and(|b| b.lent) {
-                    self.propose(Command::Drop(build)).await?;
+                let lent = self
+                    .state()
+                    .builds
+                    .get(&build)
+                    .filter(|b| b.lent)
+                    .map(|b| b.finished.is_some());
+                match lent {
+                    // Those watching it are given time to hear how it ended.
+                    Some(true) => {
+                        let commands = self.commands.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(LINGER).await;
+                            let _ = commands.send(Command::Drop(build));
+                        });
+                    }
+                    Some(false) => {
+                        self.propose(Command::Drop(build)).await?;
+                    }
+                    None => {}
                 }
                 Ok(CellReply::Done)
             }
@@ -500,7 +526,7 @@ impl Node {
         let LoanState::Jobs(jobs) = answer else {
             return;
         };
-        let reports = {
+        let (reports, added) = {
             let Ok(mut core) = self.session() else { return };
             let Core {
                 session, events, ..
@@ -530,11 +556,28 @@ impl Node {
                 }
             }
             let term = session.scheduler.term();
-            cells::collect(&state, events, id, &jobs, term, self.now(), now_ns())
+            let (now, at_ns) = (self.now(), now_ns());
+            let seen = &mut session.seen;
+            cells::collect(&state, events, id, &jobs, term, now, at_ns, seen)
         };
-        if !reports.is_empty() {
+        let finished = !reports.is_empty();
+        if finished {
             let _ = self.propose(Command::Finish(reports)).await;
+        }
+        if added || finished {
             self.changed.send_modify(|v| *v += 1);
+        }
+    }
+
+    /// The last line taken of each job of loan `id`.
+    fn seen_of(&self, id: BuildId, seen: &mut [u64]) {
+        let core = lock(&self.core);
+        let state = self.state();
+        let (Some(session), Some(loan)) = (&core.session, state.loans.get(&id)) else {
+            return;
+        };
+        for (seen, &job) in seen.iter_mut().zip(&loan.jobs) {
+            *seen = session.seen.get(&(id, job)).copied().unwrap_or(0);
         }
     }
 
@@ -563,7 +606,10 @@ impl Node {
                 .iter()
                 .find(|c| c.name == *cell)
                 .and_then(|c| self.link(&c.name, &c.coordinators));
-            let order = cells::loan_order(&self.state(), *id);
+            let mut order = cells::loan_order(&self.state(), *id);
+            if let Some(order) = &mut order {
+                self.seen_of(*id, &mut order.seen);
+            }
             match (link, order) {
                 (Some(link), Some(order)) => {
                     sent.insert(*id, cell.clone());
@@ -619,6 +665,7 @@ impl Node {
         };
         if let Some(session) = lock(&self.core).session.as_mut() {
             session.lent.retain(|key, _| open.contains(key));
+            session.seen.retain(|(id, _), _| sent.contains_key(id));
         }
     }
 

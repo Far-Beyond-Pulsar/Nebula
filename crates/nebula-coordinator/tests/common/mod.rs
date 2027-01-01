@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use nebula_coordinator::{Config, Coordinator, Place};
 use nebula_net::{Cluster, Conn, Key, Keys};
 use nebula_proto::wire::{
-    AgentInfo, Heartbeat, JobResult, Lease, Orders, Request, Response, Role, Submission,
+    AgentEvent, AgentInfo, Heartbeat, JobResult, Lease, Orders, Request, Response, Role, Submission,
 };
 use nebula_proto::{
     BlobId, BuildId, BuilderRef, EventKind, Graph, JobId, JobSpec, LaneKind, Outcome,
@@ -157,6 +157,8 @@ pub struct Seen {
     /// Ignore orders to copy blobs.
     pub no_copies: bool,
     pub dead: bool,
+    /// Lines to send with the next heartbeat.
+    pub said: Vec<AgentEvent>,
 }
 
 pub struct Agent {
@@ -228,7 +230,7 @@ async fn run_agent(
                     running: seen.running.iter().map(|l| l.running).collect(),
                     added_blobs: std::mem::take(&mut seen.added),
                     dropped_blobs: Vec::new(),
-                    events: Vec::new(),
+                    events: std::mem::take(&mut seen.said),
                     held_sets: seen.held_sets.clone(),
                     refused: Vec::new(),
                 }))
@@ -291,6 +293,12 @@ fn obey(
         seen.sources
             .extend(lease.sources.iter().flat_map(|(_, from)| from.clone()));
         seen.running.push(lease.clone());
+        seen.said.push(AgentEvent {
+            build: lease.running.build,
+            job: lease.running.job,
+            at_ns: 0,
+            kind: EventKind::Log(format!("running on {name}")),
+        });
         let (cluster, shared, name) = (cluster.clone(), shared.clone(), name.to_string());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(job_ms)).await;

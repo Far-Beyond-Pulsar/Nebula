@@ -50,6 +50,11 @@ impl EventLog {
         self.events.back().map_or(0, |e| e.seq)
     }
 
+    /// Every event, in order.
+    pub fn events(&self) -> impl Iterator<Item = &Event> {
+        self.events.iter()
+    }
+
     /// The events of one job, in order.
     pub fn of(&self, job: JobId) -> impl Iterator<Item = &Event> {
         self.events.iter().filter(move |e| e.job == job)

@@ -25,6 +25,8 @@ pub const MAX_FINISHED_BUILDS: usize = 128;
 /// The most jobs the remembered finished builds have between them; the newest
 /// one is kept whatever its size.
 const MAX_FINISHED_JOBS: usize = 500_000;
+/// The longest job title that is told, and kept once a build is finished.
+const MAX_TITLE_BYTES: usize = 128;
 /// The most finished job results remembered for the cache.
 pub const MAX_RESULTS: usize = 50_000;
 /// The longest failure message kept.
@@ -183,6 +185,12 @@ impl Work {
     }
 }
 
+fn title(full: &str) -> String {
+    let mut title = full.to_string();
+    truncate(&mut title, MAX_TITLE_BYTES);
+    title
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Build {
     pub label: String,
@@ -198,6 +206,8 @@ pub struct Build {
     pub finished: Option<u64>,
     pub jobs: Vec<Option<Done>>,
     pub work: Option<Work>,
+    /// The jobs' titles, kept once `work` is dropped.
+    titles: Vec<String>,
     /// How many of `jobs` are done, and of those how many did not succeed.
     pub done: u32,
     pub failed: u32,
@@ -206,6 +216,14 @@ pub struct Build {
 }
 
 impl Build {
+    /// The title of each job, cut to [`MAX_TITLE_BYTES`].
+    pub fn titles(&self) -> Vec<String> {
+        match &self.work {
+            Some(work) => work.graph.jobs().iter().map(|j| title(&j.title)).collect(),
+            None => self.titles.clone(),
+        }
+    }
+
     fn end(&mut self, job: usize, outcome: Outcome, output: Option<BlobId>) {
         self.done += 1;
         self.failed += u32::from(!outcome.is_success());
@@ -465,6 +483,7 @@ impl State {
                     outside: outside.unwrap_or_default(),
                     bytes,
                 }),
+                titles: Vec::new(),
                 done: 0,
                 failed: 0,
                 rebuilds: BTreeMap::new(),
@@ -582,6 +601,7 @@ impl State {
         }
         self.clock += 1;
         build.finished = Some(self.clock);
+        build.titles = build.titles();
         build.work = None;
         let newest_first: BTreeMap<std::cmp::Reverse<u64>, (BuildId, usize)> = self
             .builds

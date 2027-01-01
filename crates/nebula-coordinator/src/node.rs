@@ -124,6 +124,8 @@ struct Session {
     view: RootView,
     /// Where lent jobs run, in a cell.
     lent: HashMap<(BuildId, JobId), String>,
+    /// The last line taken of each lent job, by the loan and the job of its own build.
+    seen: HashMap<(BuildId, JobId), u64>,
 }
 
 impl Session {
@@ -230,6 +232,7 @@ impl Node {
                         bells: HashMap::new(),
                         view: RootView::new(self.now(), self.config.down_after_ms),
                         lent: HashMap::new(),
+                        seen: HashMap::new(),
                     });
                 }
                 Ok(core)
@@ -617,6 +620,7 @@ impl Node {
             build: id,
             set: build.set,
             jobs,
+            titles: build.titles(),
             machines,
         })))
     }
@@ -834,15 +838,15 @@ impl Node {
             Request::Peer(bytes) => Ok(self.peer_request(&bytes).await),
             Request::Submit(submission) => self.submit(submission).await,
             Request::Cancel(build) => {
-                self.route(build).await?;
+                self.route(build, false).await?;
                 self.change(Command::Cancel(build)).await
             }
             Request::Events { build, after } => {
-                self.route(build).await?;
+                self.route(build, true).await?;
                 self.events(build, after).await
             }
             Request::Status(build) => {
-                self.route(build).await?;
+                self.route(build, true).await?;
                 self.status(build)
             }
             Request::Plugins => {

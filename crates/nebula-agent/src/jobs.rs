@@ -133,7 +133,7 @@ struct Files {
 enum Ended {
     /// It failed, and the leader is told so.
     Failed(String),
-    /// This machine could not get what the job reads. That says nothing about
+    /// This machine could not get what the job needs. That says nothing about
     /// the job, so no result is sent: the leader misses it from the jobs held
     /// here and gives it out again.
     GivenUp(String),
@@ -306,10 +306,14 @@ async fn run_hosted(
     lease: &Lease,
     files: Files,
     gpu: Option<u32>,
-) -> Result<Files, String> {
+) -> Result<Files, Ended> {
     let shared = &report.shared;
-    let plugin_dir: PathBuf = shared.sets.dir(lease.set).await?;
-    let mut host = shared.hosts.take(lease.set, Path::new(&plugin_dir)).await?;
+    // A set that is not here says nothing about the job.
+    let plugin_dir: PathBuf = shared.sets.dir(lease.set).await.map_err(Ended::GivenUp)?;
+    let mut host = shared
+        .hosts
+        .take(lease.set, Path::new(&plugin_dir), &lease.builder)
+        .await?;
     let offered = host
         .builders
         .iter()
@@ -320,7 +324,7 @@ async fn run_hosted(
             lease.builder.id, lease.builder.version, lease.set
         );
         shared.hosts.put(lease.set, host);
-        return Err(message);
+        return Err(message.into());
     }
     report.step(Step::Run);
     let request = HostRequest::Run {
@@ -340,7 +344,7 @@ async fn run_hosted(
             }
             Ok(HostReply::Failed(error)) => {
                 shared.hosts.put(lease.set, host);
-                return Err(error);
+                return Err(error.into());
             }
             Ok(HostReply::Builders { .. }) => answer = Err("an unexpected reply".into()),
             Err(error) => answer = Err(error),
@@ -351,7 +355,7 @@ async fn run_hosted(
     for line in tail {
         report.log(&format!("host stderr: {line}"));
     }
-    Err(format!("the builder host crashed ({status}; {error})"))
+    Err(format!("the builder host crashed ({status}; {error})").into())
 }
 
 /// Send the result until a leader takes it.

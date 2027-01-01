@@ -197,6 +197,31 @@ fn a_lost_machine_has_its_job_moved_and_after_three_it_fails() {
 }
 
 #[test]
+fn a_lost_machine_is_listed_as_not_alive_for_a_while() {
+    let state = State::default();
+    let mut sched = scheduler(&state, vec![agent("stays", 1), agent("goes", 1)]);
+    let listed = |sched: &Scheduler| {
+        let status = sched.agent_status();
+        status
+            .into_iter()
+            .map(|a| (a.name, a.alive))
+            .collect::<Vec<_>>()
+    };
+    let at = |sched: &mut Scheduler, now| {
+        sched.heartbeat(now, &beat("stays", Vec::new()), &state);
+        sched.tick(now, &state);
+    };
+    at(&mut sched, 2_000);
+    let both = |goes| vec![("goes".to_string(), goes), ("stays".to_string(), true)];
+    assert_eq!(listed(&sched), both(false));
+    sched.register(2_100, agent("goes", 1), &state);
+    assert_eq!(listed(&sched), both(true));
+    at(&mut sched, 4_000);
+    at(&mut sched, 4_000 + 10 * 60_000 + 1);
+    assert_eq!(listed(&sched), [("stays".to_string(), true)]);
+}
+
+#[test]
 fn a_new_leader_keeps_what_runs_and_waits_before_the_rest() {
     let mut state = State::default();
     let build = submit(&mut state, 1, &[(&[], 1), (&[], 1)]);
@@ -520,6 +545,7 @@ fn a_refused_plugin_stops_only_its_own_builders() {
             id: "bad".into(),
             version: "1".into(),
             reason: "not signed".into(),
+            retrying: false,
         }];
         info
     };
@@ -542,14 +568,15 @@ fn a_refused_plugin_stops_only_its_own_builders() {
         panic!("a refused builder will not run")
     };
     assert!(why[0].contains("plugin bad 1") && why[0].contains("not signed"));
-    for now in [0, 900, 1_800] {
+    // The wait starts once the leader's grace is over.
+    for now in [0, 500, 1_400, 2_300] {
         sched.heartbeat(now, &refusing_beat("a"), &state);
         sched.heartbeat(now, &refusing_beat("b"), &state);
         let tick = sched.tick(now, &state);
         assert!(tick.started.is_empty() && tick.finish.is_empty());
     }
-    sched.heartbeat(2_000, &refusing_beat("a"), &state);
-    let tick = sched.tick(2_000, &state);
+    sched.heartbeat(2_500, &refusing_beat("a"), &state);
+    let tick = sched.tick(2_500, &state);
     assert!(matches!(
         &tick.finish[0].outcome,
         Outcome::Failed(why) if why.contains("bad 1") && why.contains("not signed")
@@ -558,13 +585,46 @@ fn a_refused_plugin_stops_only_its_own_builders() {
 
     // One that joins in time and takes the plugin runs the job.
     let build = submit(&mut state, TERM, &[(&[], 2)]);
-    sched.tick(2_000, &state);
+    sched.tick(2_500, &state);
     let mut other = bare("c");
     other.refused.clear();
-    sched.register(2_100, other, &state);
-    let tick = sched.tick(2_100, &state);
+    sched.register(2_600, other, &state);
+    let tick = sched.tick(2_600, &state);
     assert_eq!(tick.started[0].machine, "c");
     assert_eq!(tick.started[0].build, build);
+}
+
+#[test]
+fn a_job_waits_for_a_plugin_that_is_still_being_fetched() {
+    let mut state = State::default();
+    let put = PluginChange::Put(PluginEntry {
+        id: "bad".into(),
+        version: "1".into(),
+        host_version: "h".into(),
+        builders: vec![BuilderInfo {
+            builder: builder(),
+            plugin: "bad".into(),
+            lane: LaneKind::Cpu,
+        }],
+        files: Vec::new(),
+    });
+    state.apply(TERM, Command::ChangePlugins(Box::new(put)));
+    let mut beat = refusing_beat("a");
+    beat.ready_set = state.current;
+    beat.refused[0].set = state.current;
+    beat.refused[0].retrying = true;
+    let build = submit(&mut state, TERM, &[(&[], 1)]);
+    let mut info = agent("a", 1);
+    info.builtin.clear();
+    let mut sched = scheduler(&state, vec![info]);
+    for now in (0..10_000).step_by(500) {
+        sched.heartbeat(now, &beat, &state);
+        let tick = sched.tick(now, &state);
+        assert!(tick.started.is_empty() && tick.finish.is_empty(), "{now}");
+    }
+    beat.refused.clear();
+    sched.heartbeat(10_000, &beat, &state);
+    assert_eq!(sched.tick(10_000, &state).started[0].build, build);
 }
 
 fn refusing_beat(name: &str) -> Heartbeat {
@@ -575,6 +635,7 @@ fn refusing_beat(name: &str) -> Heartbeat {
         id: "bad".into(),
         version: "1".into(),
         reason: "not signed".into(),
+        retrying: false,
     }];
     beat
 }

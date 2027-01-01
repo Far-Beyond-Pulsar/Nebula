@@ -10,7 +10,7 @@
 //! until every job is done. Both ends write the loan in their log, so a new
 //! leader on either side carries on.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use nebula_proto::wire::{
     CellStatus, CheckAnswer, JobState, Location, Submission, Verdict, UNAVAILABLE,
@@ -18,9 +18,9 @@ use nebula_proto::wire::{
 use nebula_proto::{BlobId, BuildId, EventKind, Graph, JobId, LaneKind, SetInfo};
 use serde::{Deserialize, Serialize};
 
-use crate::events::Events;
+use crate::events::{EventLog, Events};
 use crate::sched::{Need, Scheduler};
-use crate::state::{Command, Loan, Removal, State};
+use crate::state::{Build, Command, Loan, Removal, State};
 
 /// A cell borrows once it has more than this many waiting jobs for each lane.
 const BORROW_OVER: usize = 2;
@@ -97,15 +97,21 @@ pub struct LoanOrder {
     /// What each job reads besides its input.
     pub needed: Vec<Vec<BlobId>>,
     pub set: u64,
+    /// The number of the last line of each job that the owner has, as
+    /// [`LentJob::seq`] told it.
+    pub seen: Vec<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LentJob {
     pub state: JobState,
-    /// Where it ran and what it said, once it is done.
+    /// Where it runs or ran, once it has started.
     pub lane: Option<(LaneKind, u32)>,
     pub machine: Option<String>,
+    /// What it said after [`LoanOrder::seen`], and the number of the last of
+    /// those lines.
     pub lines: Vec<String>,
+    pub seq: u64,
     /// Where its output is.
     pub sources: Vec<String>,
 }
@@ -508,6 +514,7 @@ pub fn loan_order(state: &State, id: BuildId) -> Option<LoanOrder> {
         },
         needed,
         set: build.set,
+        seen: vec![0; loan.jobs.len()],
     })
 }
 
@@ -529,63 +536,7 @@ pub fn lend(
     let submission = &order.submission;
     let jobs = submission.graph.jobs();
     if let Some(build) = state.builds.get(&submission.build) {
-        let log = events.logs.get(&submission.build);
-        let mut bytes = 0;
-        let lent = build
-            .jobs
-            .iter()
-            .enumerate()
-            .map(|(i, done)| {
-                let job = JobId(i as u32);
-                let mut lent = LentJob {
-                    state: JobState::Waiting,
-                    lane: None,
-                    machine: None,
-                    lines: Vec::new(),
-                    sources: Vec::new(),
-                };
-                match done {
-                    Some(done) => {
-                        lent.state = JobState::Done {
-                            outcome: done.outcome.clone(),
-                            output: done.output,
-                        };
-                        if let Some(output) = done.output {
-                            let located = scheduler.locate(&[output]);
-                            lent.sources = located.into_iter().flat_map(|l| l.holders).collect();
-                        }
-                        if let Some(log) = log.filter(|_| bytes < LENT_BYTES) {
-                            for event in log.of(job) {
-                                match &event.kind {
-                                    EventKind::Started {
-                                        machine,
-                                        lane,
-                                        index,
-                                    } => {
-                                        let name = log.machines.get(machine.0 as usize);
-                                        lent.machine = name.cloned();
-                                        lent.lane = Some((*lane, *index));
-                                    }
-                                    EventKind::Log(line) => lent.lines.push(line.clone()),
-                                    EventKind::Step(_) | EventKind::Finished(_) => {}
-                                }
-                            }
-                            let more = lent.lines.len().saturating_sub(LENT_LINES);
-                            lent.lines.drain(..more);
-                            bytes += lent.lines.iter().map(String::len).sum::<usize>();
-                        }
-                    }
-                    None => {
-                        if let Some(machine) = scheduler.runner(submission.build, job) {
-                            lent.state = JobState::Running {
-                                machine: machine.to_string(),
-                            };
-                        }
-                    }
-                }
-                lent
-            })
-            .collect();
+        let lent = lent_jobs(build, scheduler, events, order);
         return Lending::Answer(LoanState::Jobs(lent));
     }
     let n = jobs.len();
@@ -613,8 +564,138 @@ pub fn lend(
     }))
 }
 
-/// Take what the other cell said of loan `id`: the results to agree on. What
-/// was said by the jobs that finished goes into the events of `term`.
+/// How the jobs of an accepted loan stand, with where they started and what
+/// they have said that the owner has not had.
+fn lent_jobs(
+    build: &Build,
+    scheduler: &Scheduler,
+    events: &Events,
+    order: &LoanOrder,
+) -> Vec<LentJob> {
+    let id = order.submission.build;
+    let log = events.logs.get(&id);
+    let mut lent: Vec<LentJob> = build
+        .jobs
+        .iter()
+        .enumerate()
+        .map(|(i, done)| {
+            let mut lent = LentJob {
+                state: JobState::Waiting,
+                lane: None,
+                machine: None,
+                lines: Vec::new(),
+                seq: order.seen.get(i).copied().unwrap_or(0),
+                sources: Vec::new(),
+            };
+            match done {
+                Some(done) => {
+                    lent.state = JobState::Done {
+                        outcome: done.outcome.clone(),
+                        output: done.output,
+                    };
+                    if let Some(output) = done.output {
+                        let located = scheduler.locate(&[output]);
+                        lent.sources = located.into_iter().flat_map(|l| l.holders).collect();
+                    }
+                }
+                None => {
+                    if let Some(machine) = scheduler.runner(id, JobId(i as u32)) {
+                        lent.state = JobState::Running {
+                            machine: machine.to_string(),
+                        };
+                    }
+                }
+            }
+            lent
+        })
+        .collect();
+    let Some(log) = log else { return lent };
+    let mut said: Vec<Vec<(u64, &String)>> = vec![Vec::new(); lent.len()];
+    for event in log.events() {
+        let i = event.job.0 as usize;
+        let Some(job) = lent.get_mut(i) else { continue };
+        match &event.kind {
+            EventKind::Started {
+                machine,
+                lane,
+                index,
+            } => {
+                job.machine = log.machines.get(machine.0 as usize).cloned();
+                job.lane = Some((*lane, *index));
+            }
+            EventKind::Log(line) if event.seq > job.seq => said[i].push((event.seq, line)),
+            _ => {}
+        }
+    }
+    let mut bytes = 0;
+    for (job, said) in lent.iter_mut().zip(said) {
+        if bytes >= LENT_BYTES {
+            // These come with a later answer.
+            continue;
+        }
+        let Some(&(last, _)) = said.last() else {
+            continue;
+        };
+        job.seq = last;
+        let more = said.len().saturating_sub(LENT_LINES);
+        job.lines = said[more..].iter().map(|&(_, line)| line.clone()).collect();
+        bytes += job.lines.iter().map(String::len).sum::<usize>();
+    }
+    lent
+}
+
+/// Put into the events of `term` that `job` of `build` started on `machine`,
+/// unless they say so already.
+fn tell_start(
+    log: &mut EventLog,
+    job: JobId,
+    machine: &str,
+    (lane, index): (LaneKind, u32),
+    term: u64,
+    at_ns: u64,
+) -> bool {
+    let machine = log.machine(machine);
+    let kind = EventKind::Started {
+        machine,
+        lane,
+        index,
+    };
+    let last = log
+        .of(job)
+        .filter(|e| matches!(e.kind, EventKind::Started { .. } | EventKind::Finished(_)))
+        .last();
+    if last.is_some_and(|e| e.kind == kind) {
+        return false;
+    }
+    log.append(term, at_ns, job, kind);
+    true
+}
+
+/// How many lines of `job` the events have from its last run in `cell`.
+fn lines_from(log: &EventLog, job: JobId, cell: &str) -> usize {
+    let mut there = false;
+    let mut lines = 0;
+    for event in log.of(job) {
+        match &event.kind {
+            EventKind::Started { machine, .. } => {
+                let name = log.machines.get(machine.0 as usize);
+                there = name
+                    .and_then(|n| n.strip_prefix(cell))
+                    .is_some_and(|n| n.starts_with('/'));
+                lines = 0;
+            }
+            EventKind::Log(_) if there => lines += 1,
+            _ => {}
+        }
+    }
+    lines
+}
+
+/// Take what the other cell said of loan `id`: the results to agree on, and
+/// whether events were added. Where the jobs started and what they said goes
+/// into the events of `term` as it arrives; `seen` is the last line taken of
+/// each job.
+#[allow(clippy::too_many_arguments)]
 pub fn collect(
     state: &State,
     events: &mut Events,
@@ -623,35 +704,38 @@ pub fn collect(
     term: u64,
     now: u64,
     at_ns: u64,
-) -> Vec<crate::state::Report> {
+    seen: &mut HashMap<(BuildId, JobId), u64>,
+) -> (Vec<crate::state::Report>, bool) {
+    let mut reports = Vec::new();
+    let mut added = false;
     let Some(loan) = state.loans.get(&id) else {
-        return Vec::new();
+        return (reports, added);
     };
     let Some(build) = state.builds.get(&loan.build) else {
-        return Vec::new();
+        return (reports, added);
     };
-    let mut reports = Vec::new();
     for (&job, lent) in loan.jobs.iter().zip(jobs) {
-        let open = matches!(build.jobs.get(job.0 as usize), Some(None));
-        let JobState::Done { outcome, output } = &lent.state else {
-            continue;
-        };
-        if !open {
+        if !matches!(build.jobs.get(job.0 as usize), Some(None)) {
             continue;
         }
         let log = events.log(loan.build, now);
-        if let (Some(machine), Some((lane, index))) = (&lent.machine, lent.lane) {
-            let machine = log.machine(&format!("{}/{machine}", loan.cell));
-            let kind = EventKind::Started {
-                machine,
-                lane,
-                index,
-            };
-            log.append(term, at_ns, job, kind);
+        if let (Some(machine), Some(lane)) = (&lent.machine, lent.lane) {
+            let machine = format!("{}/{machine}", loan.cell);
+            added |= tell_start(log, job, &machine, lane, term, at_ns);
         }
-        for line in &lent.lines {
+        // Without a number of its own, a new leader skips as many lines as the
+        // one before it had passed on.
+        let have = match seen.insert((id, job), lent.seq) {
+            Some(_) => 0,
+            None => lines_from(log, job, &loan.cell),
+        };
+        for line in lent.lines.iter().skip(have) {
             log.append(term, at_ns, job, EventKind::Log(line.clone()));
+            added = true;
         }
+        let JobState::Done { outcome, output } = &lent.state else {
+            continue;
+        };
         reports.push(crate::state::Report {
             build: loan.build,
             job,
@@ -659,5 +743,5 @@ pub fn collect(
             output: *output,
         });
     }
-    reports
+    (reports, added)
 }

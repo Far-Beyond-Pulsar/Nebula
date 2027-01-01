@@ -53,6 +53,8 @@ struct Cell {
     state: State,
     scheduler: Scheduler,
     events: Events,
+    /// The last line taken of each lent job.
+    seen: HashMap<(BuildId, JobId), u64>,
     term: u64,
     machines: Vec<Machine>,
     by_name: HashMap<String, usize>,
@@ -135,6 +137,7 @@ fn cell(i: usize) -> Cell {
         state: State::default(),
         scheduler: Scheduler::new(1, 0, config()),
         events: Events::default(),
+        seen: HashMap::new(),
         term: 1,
         machines,
         elected_at: 0,
@@ -165,6 +168,7 @@ impl Cell {
         self.elected_at = now + ELECTION;
         self.scheduler = Scheduler::new(self.term, self.elected_at, config());
         self.events = Events::default();
+        self.seen.clear();
         self.sent.clear();
         self.finish.clear();
         self.welcome = Welcome::default();
@@ -645,7 +649,12 @@ impl World {
                 .cells
                 .iter()
                 .any(|s| s.name == lender && s.alive);
-            let order = cells::loan_order(&self.cells[i].state, id);
+            let mut order = cells::loan_order(&self.cells[i].state, id);
+            if let (Some(order), Some(loan)) = (&mut order, self.cells[i].state.loans.get(&id)) {
+                for (seen, &job) in order.seen.iter_mut().zip(&loan.jobs) {
+                    *seen = self.cells[i].seen.get(&(id, job)).copied().unwrap_or(0);
+                }
+            }
             let (Some(order), true) = (order, alive) else {
                 if !self.cells[i].welcome.cells.is_empty() {
                     self.cells[i].apply(Command::Return(id));
@@ -684,8 +693,9 @@ impl World {
                         }
                     }
                     let term = c.term;
-                    let reports =
-                        cells::collect(&c.state, &mut c.events, id, &jobs, term, now, now);
+                    let seen = &mut c.seen;
+                    let (reports, _) =
+                        cells::collect(&c.state, &mut c.events, id, &jobs, term, now, now, seen);
                     self.counts.lent_done += reports.len();
                     c.apply(Command::Finish(reports));
                 }

@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// Changes whenever a message does. Both ends must match.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 /// The longest a leader holds a heartbeat or event request before answering.
 pub const HOLD_MS: u64 = 500;
 /// The most blob bytes one message carries.
@@ -107,6 +107,8 @@ pub struct BuildStatus {
     /// The plugin set it was accepted under.
     pub set: u64,
     pub jobs: Vec<JobState>,
+    /// The title of each of `jobs`, cut short if it is very long.
+    pub titles: Vec<String>,
     /// The names of the machines that events number, by `MachineId`.
     pub machines: Vec<String>,
 }
@@ -143,6 +145,9 @@ pub struct RefusedPlugin {
     pub id: String,
     pub version: String,
     pub reason: String,
+    /// It could not be fetched and is being tried again, so jobs that need it
+    /// wait rather than fail.
+    pub retrying: bool,
 }
 
 /// What an agent says when it connects, and again to a new leader.

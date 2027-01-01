@@ -33,6 +33,9 @@ const COPY_RETRY_MS: u64 = 10_000;
 const COPIES_PER_PASS: usize = 256;
 /// The most refused plugins kept of one agent.
 const MAX_REFUSED: usize = 1_000;
+/// How long a lost agent is still listed, and the most that are.
+const LOST_LISTED_MS: u64 = 10 * 60_000;
+const MAX_DEPARTED: usize = 256;
 /// The most holders of a blob looked at when choosing where a job runs.
 const AFFINITY_SCAN: usize = 64;
 /// How long after a job is done its machine's last lines are still taken.
@@ -216,19 +219,25 @@ fn offering<'a>(
         .filter(move |p| p.builders.iter().any(|b| b.builder == *builder))
 }
 
-/// Why the agent refused `plugin` of set `set`, if it did.
-fn refusal<'a>(agent: &'a Agent, set: u64, plugin: &PluginEntry) -> Option<&'a str> {
+/// What the agent said of `plugin` of set `set`, if it left it out.
+fn left_out<'a>(agent: &'a Agent, set: u64, plugin: &PluginEntry) -> Option<&'a RefusedPlugin> {
     agent
         .refused
         .iter()
         .find(|r| r.set == set && r.id == plugin.id && r.version == plugin.version)
+}
+
+/// Why the agent refused `plugin` of set `set` for good, if it did.
+fn refusal<'a>(agent: &'a Agent, set: u64, plugin: &PluginEntry) -> Option<&'a str> {
+    left_out(agent, set, plugin)
+        .filter(|r| !r.retrying)
         .map(|r| r.reason.as_str())
 }
 
 /// Whether the machine's host can load `plugin` of set `set`, and it has not
-/// refused it.
+/// left it out.
 fn takes(agent: &Agent, set: u64, plugin: &PluginEntry) -> bool {
-    can_load(&agent.info, plugin) && refusal(agent, set, plugin).is_none()
+    can_load(&agent.info, plugin) && left_out(agent, set, plugin).is_none()
 }
 
 /// Whether the machine can run `builder` of set `set` now.
@@ -287,11 +296,32 @@ impl Need {
     }
 }
 
+/// A connected agent as clients are told of it.
+fn status_of(a: &Agent) -> AgentStatus {
+    AgentStatus {
+        name: a.info.name.clone(),
+        os: a.info.os.clone(),
+        arch: a.info.arch.clone(),
+        cpu_lanes: a.info.cpu_lanes,
+        gpus: a.info.gpus.clone(),
+        memory_bytes: a.info.memory_bytes,
+        free_memory_bytes: a.free_memory,
+        running: a.leases.len() as u32,
+        ready_set: a.ready_set,
+        sync_error: a.sync_error.clone(),
+        refused: a.refused.clone(),
+        paused: a.paused,
+        alive: true,
+    }
+}
+
 pub struct Scheduler {
     term: u64,
     since: u64,
     config: SchedConfig,
     agents: BTreeMap<String, Agent>,
+    /// Agents lost a short while ago, and when each was.
+    departed: BTreeMap<String, (u64, AgentStatus)>,
     leases: BTreeMap<Key, Held>,
     /// The machine that ran each job done a short time ago, and when it was.
     ran: HashMap<Key, (String, u64)>,
@@ -324,6 +354,7 @@ impl Scheduler {
             since: now,
             config,
             agents: BTreeMap::new(),
+            departed: BTreeMap::new(),
             leases: BTreeMap::new(),
             ran: HashMap::new(),
             holders: HashMap::new(),
@@ -382,6 +413,7 @@ impl Scheduler {
         let mut refused = std::mem::take(&mut info.refused);
         refused.truncate(MAX_REFUSED);
         let blobs = std::mem::take(&mut info.blobs);
+        self.departed.remove(&name);
         // An agent that registers again may have restarted: what it was seen to
         // run and no longer does is lost. What it never confirmed is sent again.
         if let Some(old) = self.agents.get_mut(&name) {
@@ -685,10 +717,25 @@ impl Scheduler {
             .filter(|(_, a)| now.saturating_sub(a.seen) > limit)
             .map(|(name, _)| name.clone())
             .collect();
+        let kept = LOST_LISTED_MS;
+        self.departed
+            .retain(|_, (at, _)| now.saturating_sub(*at) <= kept);
         for name in gone {
             let Some(agent) = self.agents.get(&name) else {
                 continue;
             };
+            let status = AgentStatus {
+                running: 0,
+                alive: false,
+                ..status_of(agent)
+            };
+            self.departed.insert(name.clone(), (now, status));
+            if self.departed.len() > MAX_DEPARTED {
+                let oldest = self.departed.iter().min_by_key(|(_, (at, _))| *at);
+                if let Some(oldest) = oldest.map(|(name, _)| name.clone()) {
+                    self.departed.remove(&oldest);
+                }
+            }
             for key in agent.leases.iter().copied().collect::<Vec<_>>() {
                 match self.leases.get(&key) {
                     Some(held) if held.finished => {}
@@ -931,7 +978,7 @@ impl Scheduler {
             }
             // Only an input a client uploaded cannot be made again.
             if !self.available(input) {
-                if !self.agents.is_empty() {
+                if !grace && !self.agents.is_empty() {
                     let since = *self.missing.entry(key).or_insert(now);
                     if now.saturating_sub(since) > self.config.blob_wait_ms {
                         self.fail(key, format!("no agent holds its input {input}"), tick);
@@ -959,6 +1006,9 @@ impl Scheduler {
                     .entry(class.clone())
                     .or_insert_with(|| self.refused_by_all(state, &class, needs));
                 if let Some(why) = why.clone() {
+                    if grace {
+                        continue;
+                    }
                     let since = *self.refusing.entry(key).or_insert(now);
                     if now.saturating_sub(since) >= self.config.refused_wait_ms {
                         self.fail(key, why, tick);
@@ -1381,25 +1431,16 @@ impl Scheduler {
         orders
     }
 
+    /// The agents by name, with those lost a short while ago as not alive.
     pub fn agent_status(&self) -> Vec<AgentStatus> {
-        self.agents
+        let mut all: Vec<AgentStatus> = self
+            .agents
             .values()
-            .map(|a| AgentStatus {
-                name: a.info.name.clone(),
-                os: a.info.os.clone(),
-                arch: a.info.arch.clone(),
-                cpu_lanes: a.info.cpu_lanes,
-                gpus: a.info.gpus.clone(),
-                memory_bytes: a.info.memory_bytes,
-                free_memory_bytes: a.free_memory,
-                running: a.leases.len() as u32,
-                ready_set: a.ready_set,
-                sync_error: a.sync_error.clone(),
-                refused: a.refused.clone(),
-                paused: a.paused,
-                alive: true,
-            })
-            .collect()
+            .map(status_of)
+            .chain(self.departed.values().map(|(_, status)| status.clone()))
+            .collect();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all
     }
 
     /// Whether the cluster can do all of `needs` with the current plugin set.
@@ -1497,7 +1538,13 @@ impl Scheduler {
             let refused = left
                 .iter()
                 .find_map(|a| offers.iter().find_map(|&p| Some((p, refusal(a, set, p)?))));
-            left.retain(|a| builtin(a) || offers.iter().any(|p| takes(a, set, p)));
+            // One that is still fetching a plugin may yet take it.
+            left.retain(|a| {
+                builtin(a)
+                    || offers
+                        .iter()
+                        .any(|p| can_load(&a.info, p) && refusal(a, set, p).is_none())
+            });
             if let (true, Some((p, reason))) = (left.is_empty(), refused) {
                 return Err(format!(
                     "plugin {} {}, which offers {what}, is refused by every agent that could run it: {reason}",

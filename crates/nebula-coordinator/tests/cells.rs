@@ -14,7 +14,7 @@ use nebula_proto::wire::{
     BuildStatus, CellStatus, ClusterStatus, JobState, PluginChange, Request, Response, Submission,
     UNAVAILABLE,
 };
-use nebula_proto::{BuildId, BuilderInfo, BuilderRef, LaneKind, Outcome, PluginEntry};
+use nebula_proto::{BuildId, BuilderInfo, BuilderRef, EventKind, LaneKind, Outcome, PluginEntry};
 
 /// A root of three coordinators and cells by these names and sizes.
 struct World {
@@ -305,6 +305,95 @@ async fn a_big_build_borrows_lanes_and_survives_both_leaders() {
         machines.iter().any(|m| m.starts_with("spare/spare-")),
         "{machines:?}"
     );
+    world.end().await;
+}
+
+/// Follow `build` on `client` to its end.
+async fn all_events(client: &Cluster, build: BuildId) -> Vec<nebula_proto::Event> {
+    let until = Instant::now() + PATIENCE;
+    let mut all: Vec<nebula_proto::Event> = Vec::new();
+    loop {
+        assert!(Instant::now() < until, "{} events", all.len());
+        let after = all.last().map_or(0, |e| e.seq);
+        let request = Request::Events { build, after };
+        match client.call(&request, PATIENCE).await.unwrap() {
+            Response::Events { events, finished } => {
+                all.extend(events);
+                if finished {
+                    return all;
+                }
+            }
+            other => panic!(
+                "{other:?} for {build} after {} events: {:?}",
+                all.len(),
+                all.last()
+            ),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn borrowed_jobs_are_followed_as_they_run() {
+    let world = World::start(&[("home", 1), ("spare", 1)]).await;
+    let build = flat("watched", 12);
+    // Slow enough that the jobs elsewhere are seen well before they end.
+    let _home = agents(&world.cells[0], "home", 1, 3_000, &build);
+    world.agents("home", 1).await;
+    let client = world.root.client();
+    submit(&client, &build).await;
+    let _spare = agents(&world.cells[1], "spare", 4, 3_000, &flat("none", 0));
+
+    // The loan is listed where it runs, and can be watched there.
+    let spare = world.cells[1].client();
+    let until = Instant::now() + PATIENCE;
+    let loan = loop {
+        let seen = cluster_status(&spare).await;
+        if let Some(loan) = seen.builds.iter().find(|b| b.label.ends_with("(lent)")) {
+            break loan.build;
+        }
+        assert!(Instant::now() < until, "nothing was borrowed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let listed = status(&spare, loan).await;
+    assert_eq!(listed.titles.len(), listed.jobs.len());
+    assert!(listed.titles[0].starts_with("job "), "{:?}", listed.titles);
+    let cancel = spare.call(&Request::Cancel(loan), PATIENCE).await.unwrap();
+    assert!(matches!(cancel, Response::Error(_)), "{cancel:?}");
+    let (lent, own) = tokio::join!(all_events(&spare, loan), all_events(&client, build.build));
+    assert!(lent.iter().any(|e| matches!(e.kind, EventKind::Log(_))));
+
+    // Each job elsewhere was told to start, and what it said, well before it
+    // was told to have ended.
+    let machines = status(&client, build.build).await.machines;
+    let mut there = 0;
+    for job in 0..12 {
+        let of: Vec<_> = own.iter().filter(|e| e.job.0 == job).collect();
+        let starts: Vec<_> = of
+            .iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Started { machine, .. } => Some((machine, e.at_ns)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(starts.len(), 1, "{of:?}");
+        let lines = of
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::Log(_)))
+            .count();
+        assert_eq!(lines, 1, "{of:?}");
+        if machines[starts[0].0 .0 as usize].starts_with("spare/") {
+            there += 1;
+            let line = of.iter().find(|e| matches!(e.kind, EventKind::Log(_)));
+            let end = of.iter().find(|e| matches!(e.kind, EventKind::Finished(_)));
+            let early = end.unwrap().at_ns - line.unwrap().at_ns;
+            assert!(early > 1_000_000_000, "told {early} ns before its end");
+        }
+    }
+    assert!(there > 0, "no job ran elsewhere");
+    // The titles outlast the build.
+    let titles = status(&client, build.build).await.titles;
+    let named: Vec<&str> = build.graph.jobs().iter().map(|j| &j.title[..]).collect();
+    assert_eq!(titles, named);
     world.end().await;
 }
 

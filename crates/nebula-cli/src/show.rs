@@ -231,9 +231,16 @@ fn outcome(outcome: &Outcome) -> String {
 }
 
 /// Print a build's events until it is finished, then each job's output. Jobs
-/// are called by `names`, or by number past its end. Returns whether every job
-/// succeeded.
+/// are called by `names`, by their titles when there are none, and by number
+/// past their end. Returns whether every job succeeded.
 pub async fn follow(client: &Client, build: BuildId, names: &[String]) -> Result<bool, Failure> {
+    let titles;
+    let names = if names.is_empty() {
+        titles = client.status(build).await?.titles;
+        &titles
+    } else {
+        names
+    };
     let name = |job: usize| names.get(job).cloned().unwrap_or_else(|| job.to_string());
     let mut machines: Vec<String> = Vec::new();
     let mut events = client.follow(build);

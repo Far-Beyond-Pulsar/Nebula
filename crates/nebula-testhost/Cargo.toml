@@ -15,6 +15,8 @@ bincode = { workspace = true, features = ["std", "serde"] }
 
 [dev-dependencies]
 nebula-agent = { workspace = true }
+nebula-client = { workspace = true }
+nebula-coordinator = { workspace = true }
 nebula-net = { workspace = true }
 tokio = { workspace = true }
 

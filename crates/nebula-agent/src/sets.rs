@@ -180,12 +180,22 @@ pub(crate) fn request(shared: &Arc<Shared>, info: SetInfo) {
         let n = sets.next_dir.fetch_add(1, Ordering::Relaxed);
         let dir = sets.root.join(format!("{number}-{n}"));
         let state = match sync(&shared, &info, require, &dir).await {
-            Ok((size, refused)) => State::Ready {
-                dir,
-                size,
-                verified: require,
-                refused,
-            },
+            Ok((size, refused)) => {
+                if refused.iter().any(|r| r.retrying) {
+                    tokio::spawn(fetch_again(
+                        shared.clone(),
+                        info.clone(),
+                        require,
+                        dir.clone(),
+                    ));
+                }
+                State::Ready {
+                    dir,
+                    size,
+                    verified: require,
+                    refused,
+                }
+            }
             Err(error) => {
                 tracing::warn!("plugin set {number}: {error}");
                 let _ = fs::remove_dir_all(&dir);
@@ -284,6 +294,7 @@ async fn sync(
                     id: plugin.id.clone(),
                     version: plugin.version.clone(),
                     reason,
+                    retrying: false,
                 });
             }
         }
@@ -294,17 +305,89 @@ async fn sync(
         ));
     }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for plugin in &info.plugins {
+        let mine = |file: &&PluginFile| files.iter().any(|f| std::ptr::eq(*f, *file));
+        let files: Vec<&PluginFile> = plugin.files.iter().filter(mine).collect();
+        if let Err(reason) = install(shared, &files, dir).await {
+            tracing::warn!(
+                "plugin set {}: plugin {} {} is left out for now: {reason}",
+                info.number,
+                plugin.id,
+                plugin.version
+            );
+            refused.push(RefusedPlugin {
+                set: info.number,
+                id: plugin.id.clone(),
+                version: plugin.version.clone(),
+                reason: format!("{reason} (trying again)"),
+                retrying: true,
+            });
+        }
+    }
+    Ok((size, refused))
+}
+
+/// Put the files of one plugin into `dir`, all of them or none.
+async fn install(shared: &Shared, files: &[&PluginFile], dir: &Path) -> Result<(), String> {
+    let mut pins = Vec::new();
+    let mut fetched = Vec::new();
     for file in files {
-        let _pin = shared.store.pin(file.blob);
+        pins.push(shared.store.pin(file.blob));
         let from = shared
             .blobs
             .fetch(&shared.cluster, file.blob, &[])
             .await
             .map_err(|e| e.message)?;
-        let to = dir.join(&file.name);
+        fetched.push((from, dir.join(&file.name)));
+    }
+    for (from, to) in fetched {
         if fs::hard_link(&from, &to).is_err() {
             fs::copy(&from, &to).map_err(|e| e.to_string())?;
         }
     }
-    Ok((size, refused))
+    Ok(())
+}
+
+/// Go on fetching the plugins of a synced set that could not be, for as long
+/// as the set is kept in `dir`.
+async fn fetch_again(shared: Arc<Shared>, info: SetInfo, require: bool, dir: PathBuf) {
+    loop {
+        tokio::time::sleep(RETRY_AFTER).await;
+        let waiting: Vec<(String, String)> = match lock(&shared.sets.states).get(&info.number) {
+            Some(State::Ready {
+                dir: held, refused, ..
+            }) if *held == dir => refused
+                .iter()
+                .filter(|r| r.retrying)
+                .map(|r| (r.id.clone(), r.version.clone()))
+                .collect(),
+            _ => return,
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        for (id, version) in waiting {
+            let plugin = info
+                .plugins
+                .iter()
+                .find(|p| p.id == id && p.version == version);
+            // It was accepted the first time, so this gives the same files.
+            let accepted = plugin.map(|p| accept(&shared, p, require, &HashSet::new()));
+            let Some(Ok(files)) = accepted else { continue };
+            if install(&shared, &files, &dir).await.is_err() {
+                continue;
+            }
+            if let Some(State::Ready {
+                dir: held, refused, ..
+            }) = lock(&shared.sets.states).get_mut(&info.number)
+            {
+                if *held == dir {
+                    refused.retain(|r| r.id != id || r.version != version);
+                }
+            }
+            // Idle hosts started without it.
+            shared.hosts.forget(info.number);
+            shared.outbox.poke();
+        }
+    }
 }

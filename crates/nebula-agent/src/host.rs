@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nebula_proto::host::{HostReply, HostRequest, MAX_MESSAGE};
-use nebula_proto::BuilderInfo;
+use nebula_proto::{BuilderInfo, BuilderRef};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
@@ -213,13 +213,21 @@ impl Hosts {
         Ok(self.spawn(empty_dir).await?.version.clone())
     }
 
-    pub async fn take(&self, set: u64, plugin_dir: &Path) -> Result<Host, String> {
+    /// A host of `set`, preferably an idle one that offers `builder`.
+    pub async fn take(
+        &self,
+        set: u64,
+        plugin_dir: &Path,
+        builder: &BuilderRef,
+    ) -> Result<Host, String> {
         loop {
             let idle = lock(&self.idle).get_mut(&set).and_then(Vec::pop);
             match idle {
-                // One that ended while it waited is of no use.
+                // One that ended while it waited is of no use, and one without
+                // the builder may have started before its plugin arrived.
                 Some(mut host) => {
-                    if matches!(host.child.try_wait(), Ok(None)) {
+                    let offers = host.builders.iter().any(|i| i.builder == *builder);
+                    if offers && matches!(host.child.try_wait(), Ok(None)) {
                         return Ok(host);
                     }
                 }

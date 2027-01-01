@@ -213,7 +213,9 @@ impl Cluster {
                     let ready = status
                         .agents
                         .iter()
-                        .filter(|a| a.ready_set == status.set && !a.paused && a.running == 0)
+                        .filter(|a| {
+                            a.alive && a.ready_set == status.set && !a.paused && a.running == 0
+                        })
                         .count();
                     let alive = status.coordinators.iter().filter(|c| c.alive).count();
                     if alive == self.coordinators.len()
@@ -562,6 +564,7 @@ impl Cluster {
         Ok(status
             .agents
             .into_iter()
+            .filter(|a| a.alive)
             .map(|a| {
                 let refused = a
                     .refused

@@ -844,3 +844,41 @@ async fn pausing_and_stopping() {
     assert_eq!(script.results[0].outcome, Outcome::Succeeded);
     assert!(script.last.as_ref().unwrap().paused);
 }
+
+#[tokio::test]
+async fn a_plugin_that_cannot_be_fetched_is_tried_again_alone() {
+    let mut test = Test::new().await;
+    let config = test.config();
+    test.start(config).await;
+
+    let good = test.plugin(&["test.echo"]);
+    let mut late = test.plugin(&["test.sleep"]);
+    late.id = "late".into();
+    late.files[0].name = "late.json".into();
+    // Nobody can give its file yet.
+    let blob = late.files[0].blob;
+    let bytes = test.script.lock().unwrap().blobs.remove(&blob).unwrap();
+    test.script.lock().unwrap().set = SetInfo {
+        number: 1,
+        plugins: vec![late, good],
+        settings: Settings {
+            require_signed_plugins: false,
+        },
+    };
+    test.ready(1).await;
+    test.refused(1, &["late 1:", "trying again"]).await;
+    // A host that started without it is kept.
+    let echo = test.give("test.echo", b"x", &[]);
+    assert_eq!(test.result(echo).await.outcome, Outcome::Succeeded);
+
+    test.script.lock().unwrap().blobs.insert(blob, bytes);
+    let script = test.script.clone();
+    until("the plugin to arrive", || {
+        let script = script.lock().unwrap();
+        script.last.as_ref()?.refused.is_empty().then_some(())
+    })
+    .await;
+    let sleep = test.give("test.sleep", b"1", &[]);
+    assert_eq!(test.result(sleep).await.outcome, Outcome::Succeeded);
+    test.stop().await;
+}
