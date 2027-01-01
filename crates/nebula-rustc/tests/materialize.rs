@@ -258,14 +258,32 @@ fn a_compile_run_elsewhere_can_be_linked() {
 }
 
 #[test]
-fn an_output_that_names_the_work_root_is_refused() {
+fn a_path_a_crate_keeps_is_the_callers() {
     let (p, args, env) = project(
         "baked",
         "pub const HOME: &str = env!(\"CARGO_MANIFEST_DIR\");",
     );
-    let gathered = gathered(&p, &args, &env);
-    let error = run_elsewhere(&p, &gathered).unwrap_err();
-    assert!(error.contains("work root"), "{error}");
+    // The agent has none of the files where the caller has them.
+    let answer = run_elsewhere(&p, &gathered(&p, &args, &env)).unwrap();
+    assert_eq!(answer.code, 0);
+    for file in &answer.files {
+        std::fs::write(&file.path, &file.bytes).unwrap();
+    }
+    let main = p.write("ws/main.rs", "fn main() { print!(\"{}\", top::HOME) }\n");
+    let program = p.root.join("program");
+    let deps = p.path("deps");
+    compile(
+        &p.root.join("ws"),
+        &words(format!(
+            "{} --edition=2021 --extern top={deps}/libtop-t1.rlib -L dependency={deps} -o {}",
+            main.display(),
+            program.display(),
+        )),
+    );
+    let said = Command::new(program).output().unwrap().stdout;
+    let said = PathBuf::from(String::from_utf8(said).unwrap());
+    // Repeated separators name the same folder.
+    assert_eq!(said.canonicalize().unwrap(), p.root.join("ws/top"));
 }
 
 #[test]

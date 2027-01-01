@@ -102,6 +102,36 @@ fn same_here(path: &str, files: &[InputFile]) -> bool {
             .all(|file| std::fs::read(&file.path).is_ok_and(|b| BlobId::of(&b) == file.blob))
 }
 
+/// Write the caller's path over every path under the work root that an output
+/// kept (a crate's `env!("OUT_DIR")`, say), without moving a byte: a longer or
+/// shorter string would break the file around it. The room the root took is
+/// filled with separators, which a path may repeat: `/w/root/home/a` becomes
+/// `////////home/a`, and `D:\w\root\C\a` becomes `C:\\\\\\\\\a`.
+fn respell(bytes: &mut [u8], root: &str) {
+    let root = root.as_bytes();
+    let windows = root.contains(&b'\\');
+    let mut i = 0;
+    while i + root.len() <= bytes.len() {
+        if !bytes[i..].starts_with(root) {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i + root.len()..];
+        if !windows {
+            if rest.first() == Some(&b'/') {
+                bytes[i..i + root.len()].fill(b'/');
+            }
+        } else if let Some((letter, 2)) = drive(rest) {
+            // The root, `\C\`: as many bytes as `C:\` and the root's again.
+            let end = i + root.len() + 3;
+            bytes[i..end].fill(b'\\');
+            bytes[i] = letter;
+            bytes[i + 1] = b':';
+        }
+        i += root.len();
+    }
+}
+
 /// Say what was being done with which file: "the system cannot find the path"
 /// alone names neither.
 fn at<T>(what: &str, path: &Path, done: io::Result<T>) -> io::Result<T> {
@@ -311,10 +341,13 @@ fn compile(
             let mut bytes = at("reading", &here, std::fs::read(&here))?;
             if path.ends_with(".d") {
                 bytes = without_root(&bytes, &root_text);
-            } else if !path.ends_with(".pdb") && contains(&bytes, root_text.as_bytes()) {
-                return Err(io::Error::other(format!(
-                    "{path} holds a path of this machine's work root"
-                )));
+            } else if !path.ends_with(".pdb") {
+                respell(&mut bytes, &root_text);
+                if contains(&bytes, root_text.as_bytes()) {
+                    return Err(io::Error::other(format!(
+                        "{path} holds a path of this machine's work root"
+                    )));
+                }
             }
             files.push(OutputFile { path, bytes });
         }
@@ -372,6 +405,16 @@ mod tests {
         std::fs::write(&file, b"two").unwrap();
         assert!(!same_here(folder, &sent));
         assert!(!same_here("/no/such/folder", &sent));
+    }
+
+    #[test]
+    fn a_kept_path_is_written_back_in_place() {
+        let mut unix = b"x /w/root/home/a y".to_vec();
+        respell(&mut unix, "/w/root");
+        assert_eq!(unix, b"x ////////home/a y");
+        let mut windows = br"x D:\w\root\C\a y".to_vec();
+        respell(&mut windows, r"D:\w\root");
+        assert_eq!(windows, br"x C:\\\\\\\\\\a y");
     }
 
     #[test]
