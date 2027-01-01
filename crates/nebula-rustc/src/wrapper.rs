@@ -203,9 +203,6 @@ fn write_outputs(manifest: &Manifest, answer: &Answer) -> io::Result<()> {
     Ok(())
 }
 
-/// How many times a compile is tried on the cluster before this machine does it.
-const TRIES: u32 = 2;
-
 /// Why a compile was not done by the cluster: a short word the editor can group
 /// by, and the whole reason.
 struct Here {
@@ -293,7 +290,7 @@ fn send(config: &Config, call: &Call) -> Result<Done, Here> {
     // A failure may be one agent's, or a moment without a leader: try again
     // before this machine does the work.
     let mut last = here("cluster")("not tried".into());
-    for attempt in 1..=TRIES {
+    for attempt in 1..=config.tries {
         match remote::compile(config, &title, &gathered) {
             Ok((answer, machine)) if answer.code == 0 => {
                 return Ok(Done {
@@ -312,7 +309,7 @@ fn send(config: &Config, call: &Call) -> Result<Done, Here> {
             }
             Err(error) => last = here("cluster")(error.to_string()),
         }
-        if attempt < TRIES {
+        if attempt < config.tries {
             log::line(
                 config.log.as_deref(),
                 &format!("trying again: {}", last.why),
@@ -376,6 +373,16 @@ pub fn run(config: &Config, call: &Call) -> i32 {
         },
         Err(why) => why,
     };
+    if config.require && why.code != "query" {
+        log::line(log, &format!("{name}: not compiled: {}", why.why));
+        report::local(config, &name, started, why.code, &why.why);
+        eprintln!(
+            "error: nebula-rustc: the cluster did not compile {name}, and this build may not \
+             compile it here (NEBULA_RUSTC_REQUIRE=1): {}",
+            why.why
+        );
+        return 1;
+    }
     log::line(log, &format!("{name}: compiling here: {}", why.why));
     // A question about the compiler is no compile of a crate.
     if config.report.is_none() || why.code == "query" {

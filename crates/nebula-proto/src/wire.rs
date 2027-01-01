@@ -62,6 +62,27 @@ pub struct Requirements {
     pub gpu: Option<String>,
 }
 
+/// How a build is to be run. The default leaves it all to the cluster.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Policy {
+    /// Only these machines run it; empty means any.
+    pub only: Vec<String>,
+    /// These machines never run it.
+    pub never: Vec<String>,
+    /// Builds with a higher number are placed first; 0 is usual.
+    pub priority: i32,
+    /// Run every job, also one whose result the cluster has kept.
+    pub fresh: bool,
+}
+
+impl Policy {
+    /// Whether `machine` may run the build's jobs.
+    pub fn allows(&self, machine: &str) -> bool {
+        (self.only.is_empty() || self.only.iter().any(|m| m == machine))
+            && !self.never.iter().any(|m| m == machine)
+    }
+}
+
 /// A build as a client sends it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Submission {
@@ -74,6 +95,7 @@ pub struct Submission {
     pub inputs: Vec<BlobId>,
     /// Each job's requirements, by [`JobId`]; may be empty.
     pub requirements: Vec<Requirements>,
+    pub policy: Policy,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

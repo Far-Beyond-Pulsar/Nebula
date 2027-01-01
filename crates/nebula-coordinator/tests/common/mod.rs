@@ -349,6 +349,7 @@ pub fn submission(label: &str, builder: &str, jobs: usize) -> Submission {
         graph,
         inputs: inputs(label, jobs),
         requirements: Vec::new(),
+        policy: Default::default(),
     }
 }
 

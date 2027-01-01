@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use nebula_proto::wire::{PluginChange, Requirements, Submission};
+use nebula_proto::wire::{PluginChange, Policy, Requirements, Submission};
 use nebula_proto::{
     BlobId, BuildId, BuilderRef, Graph, JobId, Outcome, PluginEntry, SetInfo, Settings,
 };
@@ -168,6 +168,7 @@ pub struct Work {
     pub graph: Graph,
     pub inputs: Vec<BlobId>,
     pub requirements: Vec<Requirements>,
+    pub policy: Policy,
     /// For jobs lent by another cell, what each reads besides its input;
     /// empty for a build of this cell, whose graph says it.
     pub outside: Vec<Vec<BlobId>>,
@@ -493,6 +494,7 @@ impl State {
                     graph: submission.graph,
                     inputs: submission.inputs,
                     requirements: submission.requirements,
+                    policy: submission.policy,
                     outside: outside.unwrap_or_default(),
                     bytes,
                 }),
@@ -758,6 +760,7 @@ mod tests {
             inputs: (0..jobs.len()).map(|i| BlobId::of(&[i as u8])).collect(),
             graph,
             requirements: Vec::new(),
+            policy: Default::default(),
         }
     }
 

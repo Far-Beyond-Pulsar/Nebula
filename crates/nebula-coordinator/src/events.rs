@@ -533,6 +533,7 @@ mod tests {
             inputs: vec![BlobId::of(b"in"); 2],
             graph,
             requirements: Vec::new(),
+            policy: Default::default(),
         };
         let mut state = State::default();
         let command = Command::Submit {
