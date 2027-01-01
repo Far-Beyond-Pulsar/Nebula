@@ -68,13 +68,44 @@ fn contains(bytes: &[u8], needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Take the root off every path written in `bytes`.
+/// `path` without the `\\?\` that `canonicalize` puts on Windows paths, which
+/// the compiler drops from what it writes.
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if cfg!(windows) && !rest.starts_with("UNC\\") => rest.into(),
+        _ => path,
+    }
+}
+
+/// The drive a Windows path under the root was on: [`under`] keeps `C:\a` as
+/// `C\a`, so `\C\` after the root, or `\\C\\` in JSON, reads back as `C:`. Returns
+/// the drive and how many bytes it took.
+fn drive(rest: &[u8]) -> Option<(u8, usize)> {
+    let slashes = rest.iter().take_while(|&&b| b == b'\\').count();
+    match (slashes, rest.get(slashes), rest.get(slashes + 1)) {
+        (1 | 2, Some(&letter), Some(b'\\')) if letter.is_ascii_alphabetic() => {
+            Some((letter, slashes + 1))
+        }
+        _ => None,
+    }
+}
+
+/// Take the root off every path written in `bytes`, also where JSON has doubled
+/// its backslashes.
 fn without_root(bytes: &[u8], root: &str) -> Vec<u8> {
+    let escaped = root.replace('\\', r"\\");
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(root.as_bytes()) {
+        let found = [escaped.as_str(), root]
+            .into_iter()
+            .find(|root| bytes[i..].starts_with(root.as_bytes()));
+        if let Some(root) = found {
             i += root.len();
+            if let Some((letter, taken)) = drive(&bytes[i..]) {
+                out.extend([letter, b':']);
+                i += taken;
+            }
         } else {
             out.push(bytes[i]);
             i += 1;
@@ -139,7 +170,7 @@ fn compile(
     let parent = output.parent().filter(|p| !p.as_os_str().is_empty());
     let temp = TempDir::new(parent.unwrap_or(Path::new(".")))?;
     // The compiler names files by their real paths.
-    let root = temp.path().canonicalize()?.join("root");
+    let root = plain(temp.path().canonicalize()?).join("root");
     let rustc = resolve(Path::new("rustc"), temp.path())?;
     let here = Toolchain::of(&rustc)?;
     if here.commit_hash != manifest.commit_hash {
@@ -266,5 +297,14 @@ mod tests {
     fn the_root_is_taken_off() {
         let text = without_root(b"/w/root/home/a: /w/root/home/b", "/w/root");
         assert_eq!(text, b"/home/a: /home/b");
+    }
+
+    #[test]
+    fn a_windows_drive_comes_back() {
+        let root = r"D:\w\root";
+        let text = without_root(br"D:\w\root\C\a\b.rs", root);
+        assert_eq!(text, br"C:\a\b.rs");
+        let json = without_root(br#""D:\\w\\root\\C\\a.rmeta""#, root);
+        assert_eq!(json, br#""C:\\a.rmeta""#);
     }
 }
