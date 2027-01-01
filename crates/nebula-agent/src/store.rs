@@ -294,6 +294,8 @@ impl Store {
         let upload = {
             let mut inner = lock(&self.inner);
             if inner.entries.contains_key(&blob) {
+                // Somebody thinks this agent lacks it: say again that it has it.
+                inner.changes.added.insert(blob);
                 return Ok(());
             }
             // One that is being written to right now is not stale.

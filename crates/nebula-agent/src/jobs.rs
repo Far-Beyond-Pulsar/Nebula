@@ -176,6 +176,7 @@ async fn run(shared: Arc<Shared>, lease: Lease) {
         }
         Err(Ended::GivenUp(why)) => {
             tracing::warn!(build = %key.0, job = key.1 .0, "giving the job up: {why}");
+            report.log(&format!("giving the job up: {why}"));
             lock(&shared.jobs).remove(&key);
             shared.outbox.poke();
             return;
@@ -287,7 +288,10 @@ async fn run_builtin(
                     runtime
                         .block_on(shared.blobs.fetch(&shared.cluster, blob, &[]))
                         .map_err(|error| {
-                            if error.away {
+                            // The client uploaded it, so only the client can
+                            // bring back a file that no machine has: fail at
+                            // once, with the reason, and it sends it again.
+                            if error.away && !error.nowhere {
                                 *away.borrow_mut() = Some(error.message.clone());
                             }
                             error.message

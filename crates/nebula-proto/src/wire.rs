@@ -83,6 +83,28 @@ impl Policy {
     }
 }
 
+/// One compile of a cargo build that ran on no agent, or failed on one, for
+/// viewers of the cluster. The leader keeps the latest in memory only.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompileNote {
+    /// The machine cargo runs on.
+    pub host: String,
+    pub package: String,
+    pub version: String,
+    pub name: String,
+    /// "pc" or "cluster".
+    pub place: String,
+    /// A short word for why ("small", "no-cluster", "compile-error"), and the
+    /// whole reason.
+    pub code: String,
+    pub why: String,
+    /// The exit code cargo got in the end.
+    pub exit: Option<i32>,
+    /// Milliseconds since the Unix epoch on `host`.
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 /// A build as a client sends it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Submission {
@@ -459,6 +481,14 @@ pub enum Request {
     // Coordinators only: consensus, the batched copy of events, and what the
     // cells and the root say to each other, encoded by the coordinator.
     Peer(Vec<u8>),
+
+    // New variants go here, at the end, so that the others keep their numbers.
+    /// A compile that `nebula-rustc` did not have done by an agent.
+    Note(Box<CompileNote>),
+    /// The notes after revision `after`, as with [`Request::History`].
+    Notes {
+        after: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -511,6 +541,10 @@ pub enum Response {
     Peer(Vec<u8>),
     Denied,
     Error(String),
+    Notes {
+        notes: Vec<CompileNote>,
+        next: u64,
+    },
 }
 
 impl Role {
@@ -523,6 +557,8 @@ impl Role {
             | Cancel(_)
             | Events { .. }
             | History { .. }
+            | Note(_)
+            | Notes { .. }
             | Status(_)
             | CheckBuild { .. } => {
                 matches!(self, Role::Client | Role::Admin)

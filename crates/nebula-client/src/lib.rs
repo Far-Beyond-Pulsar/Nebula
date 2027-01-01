@@ -23,8 +23,8 @@ pub use nebula_proto as proto;
 
 use nebula_net::Cluster;
 use nebula_proto::wire::{
-    BuildStatus, CheckAnswer, ClusterStatus, LaneRun, Request, Requirements, Response, Role,
-    Submission, Verdict,
+    BuildStatus, CheckAnswer, ClusterStatus, CompileNote, LaneRun, Request, Requirements, Response,
+    Role, Submission, Verdict,
 };
 use nebula_proto::{BlobId, BuildId, BuilderRef, SetInfo};
 
@@ -225,6 +225,23 @@ impl Client {
         match self.ask(&Request::History { after }).await? {
             Response::History { runs, next } => Ok((runs, next)),
             _ => Err(Error::Unexpected("History")),
+        }
+    }
+
+    /// Tell viewers of a compile that ran on no agent.
+    pub async fn note(&self, note: CompileNote) -> Result<(), Error> {
+        match self.ask(&Request::Note(Box::new(note))).await? {
+            Response::Ok => Ok(()),
+            _ => Err(Error::Unexpected("Note")),
+        }
+    }
+
+    /// The notes after `after` (0 for all that are kept), and what to pass
+    /// next time.
+    pub async fn notes(&self, after: u64) -> Result<(Vec<CompileNote>, u64), Error> {
+        match self.ask(&Request::Notes { after }).await? {
+            Response::Notes { notes, next } => Ok((notes, next)),
+            _ => Err(Error::Unexpected("Notes")),
         }
     }
 
