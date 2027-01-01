@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, VecDeque};
 use nebula_proto::{BuildId, Event, EventKind, JobId, MachineId};
 use serde::{Deserialize, Serialize};
 
-use crate::state::truncate;
+use crate::sched::{Scheduler, Tick};
+use crate::state::{truncate, State};
 
 /// The longest log line kept.
 pub const MAX_LINE_BYTES: usize = 4096;
@@ -36,8 +37,8 @@ pub struct EventLog {
     events: VecDeque<Event>,
     /// Machine names by [`MachineId`].
     pub machines: Vec<String>,
-    /// Which jobs have a `Finished` event here, by job.
-    finished: Vec<bool>,
+    /// Whether the last `Finished` here of each job was a success, by job.
+    finished: Vec<Option<bool>>,
     pub finished_count: u32,
     log_bytes: usize,
     /// When it last changed, in the node's milliseconds.
@@ -50,7 +51,20 @@ impl EventLog {
     }
 
     pub fn has_finished(&self, job: usize) -> bool {
-        self.finished.get(job).copied().unwrap_or(false)
+        self.told(job).is_some()
+    }
+
+    fn told(&self, job: usize) -> Option<bool> {
+        self.finished.get(job).copied().flatten()
+    }
+
+    /// The job runs again, so its end is to be told again.
+    fn unmark(&mut self, job: usize) {
+        if let Some(told) = self.finished.get_mut(job) {
+            if told.take().is_some() {
+                self.finished_count -= 1;
+            }
+        }
     }
 
     pub fn machine(&mut self, name: &str) -> MachineId {
@@ -64,13 +78,12 @@ impl EventLog {
         MachineId(i as u32)
     }
 
-    fn mark(&mut self, job: JobId) {
+    fn mark(&mut self, job: JobId, success: bool) {
         let job = job.0 as usize;
         if self.finished.len() <= job {
-            self.finished.resize(job + 1, false);
+            self.finished.resize(job + 1, None);
         }
-        if !self.finished[job] {
-            self.finished[job] = true;
+        if self.finished[job].replace(success).is_none() {
             self.finished_count += 1;
         }
     }
@@ -81,7 +94,7 @@ impl EventLog {
                 truncate(line, MAX_LINE_BYTES);
                 self.log_bytes += line.len();
             }
-            EventKind::Finished(_) => self.mark(event.job),
+            EventKind::Finished(outcome) => self.mark(event.job, outcome.is_success()),
             _ => {}
         }
         self.events.push_back(event);
@@ -154,6 +167,54 @@ impl Events {
         let log = self.logs.entry(build).or_default();
         log.touched = now;
         log
+    }
+
+    /// One pass of the leader of `term`: tell the outcomes that have no event
+    /// here, then schedule and tell what started. In that order, so that a job
+    /// is told to have finished before any job that needs it starts, also when
+    /// an earlier leader's event for it never arrived. Returns whether events
+    /// were added.
+    pub fn record(
+        &mut self,
+        scheduler: &mut Scheduler,
+        state: &State,
+        now: u64,
+        at_ns: u64,
+    ) -> (Tick, bool) {
+        let term = scheduler.term();
+        let mut changed = false;
+        self.logs.retain(|id, _| state.builds.contains_key(id));
+        for (&id, build) in &state.builds {
+            let log = self.log(id, now);
+            if log.finished_count == build.done && build.rebuilds.is_empty() {
+                continue;
+            }
+            for (job, done) in build.jobs.iter().enumerate() {
+                let Some(done) = done else {
+                    log.unmark(job);
+                    continue;
+                };
+                if log.told(job) != Some(done.outcome.is_success()) {
+                    let kind = EventKind::Finished(done.outcome.clone());
+                    log.append(term, at_ns, JobId(job as u32), kind);
+                    changed = true;
+                }
+            }
+        }
+        let tick = scheduler.tick(now, state);
+        for start in &tick.started {
+            let log = self.log(start.build, now);
+            let machine = log.machine(&start.machine);
+            let kind = EventKind::Started {
+                machine,
+                lane: start.lane,
+                index: start.index,
+            };
+            log.append(term, at_ns, start.job, kind);
+            changed = true;
+        }
+        self.trim();
+        (tick, changed)
     }
 
     /// Keep the log lines of all builds within their limit, dropping from the
@@ -230,9 +291,12 @@ impl Events {
 
 #[cfg(test)]
 mod tests {
-    use nebula_proto::Outcome;
+    use nebula_proto::wire::{AgentInfo, Submission};
+    use nebula_proto::{BlobId, BuilderRef, Graph, JobSpec, LaneKind, Outcome};
 
     use super::*;
+    use crate::sched::SchedConfig;
+    use crate::state::{Command, Report};
 
     #[test]
     fn a_new_leader_numbers_after_the_old_one_and_followers_mirror_it() {
@@ -254,6 +318,109 @@ mod tests {
         assert_eq!(log.after(0, 10), leader.logs[&build].after(0, 10));
         assert!(log.has_finished(0) && !log.has_finished(1));
         assert!(leader.batch(&cursors).0.is_empty());
+    }
+
+    #[test]
+    fn a_need_is_told_to_have_finished_before_its_waiter_starts() {
+        let (mut state, build) = two_jobs();
+        let mut old = Scheduler::new(1, 0, config());
+        old.register(0, agent(), &state);
+        let mut leader = Events::default();
+        leader.record(&mut old, &state, 0, 0);
+        // The first job is done, and the second is given out in the same pass
+        // that tells of it.
+        finish_first(&mut state, build);
+        leader.record(&mut old, &state, 1, 0);
+        check_order(&leader.logs[&build]);
+
+        // A new leader that only got the first start tells the end first.
+        let mut copy = Events::default();
+        let mut part = leader.batch(&Cursors::new()).0;
+        part[0].events.truncate(1);
+        copy.mirror(part, 0);
+        let mut new = Scheduler::new(2, 0, config());
+        new.register(0, agent(), &state);
+        copy.record(&mut new, &state, 1, 0);
+        check_order(&copy.logs[&build]);
+    }
+
+    fn check_order(log: &EventLog) {
+        let seq = |job, finished: bool| {
+            log.events
+                .iter()
+                .find(|e| {
+                    e.job == JobId(job)
+                        && match e.kind {
+                            EventKind::Finished(_) => finished,
+                            EventKind::Started { .. } => !finished,
+                            _ => false,
+                        }
+                })
+                .map(|e| e.seq)
+        };
+        assert!(seq(0, true).unwrap() < seq(1, false).unwrap());
+    }
+
+    fn config() -> SchedConfig {
+        SchedConfig {
+            grace_ms: 0,
+            memory_floor: 0,
+            ..SchedConfig::default()
+        }
+    }
+
+    fn agent() -> AgentInfo {
+        AgentInfo {
+            name: "a".into(),
+            blob_addr: "a:1".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            cpu_lanes: 1,
+            gpus: Vec::new(),
+            memory_bytes: 1,
+            toolchains: Vec::new(),
+            host_version: None,
+            ready_set: 0,
+            builtin: vec![BuilderRef {
+                id: "k".into(),
+                version: 0,
+            }],
+            running: Vec::new(),
+            blobs: vec![BlobId::of(b"in")],
+        }
+    }
+
+    fn two_jobs() -> (State, BuildId) {
+        let mut graph = Graph::new();
+        let first = graph.add(JobSpec::new("a", "k", LaneKind::Cpu)).unwrap();
+        graph
+            .add(JobSpec::new("b", "k", LaneKind::Cpu).after(first))
+            .unwrap();
+        let build = BuildId::new();
+        let submission = Submission {
+            build,
+            label: "b".into(),
+            inputs: vec![BlobId::of(b"in"); 2],
+            graph,
+            requirements: Vec::new(),
+        };
+        let mut state = State::default();
+        let command = Command::Submit {
+            submission: Box::new(submission),
+            set: 0,
+        };
+        state.apply(1, command);
+        (state, build)
+    }
+
+    fn finish_first(state: &mut State, build: BuildId) {
+        let report = Report {
+            build,
+            job: JobId(0),
+            outcome: Outcome::Succeeded,
+            output: Some(BlobId::of(b"in")),
+        };
+        state.apply(1, Command::Finish(vec![report]));
     }
 
     #[test]

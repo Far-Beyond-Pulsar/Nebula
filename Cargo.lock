@@ -1441,6 +1441,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "nebula-cluster-test"
+version = "0.1.0"
+dependencies = [
+ "nebula-client",
+ "nebula-net",
+ "nebula-proto",
+ "tokio",
+]
+
+[[package]]
 name = "nebula-coordinator"
 version = "0.1.0"
 dependencies = [

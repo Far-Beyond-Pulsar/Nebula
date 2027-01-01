@@ -14,7 +14,7 @@ use nebula_proto::{
     BlobId, BuildId, BuilderInfo, BuilderRef, JobId, LaneKind, Outcome, PluginEntry, PluginSet,
 };
 
-use crate::state::{result_key, Build, Report, State};
+use crate::state::{result_key, Build, Lost, Report, State};
 
 /// How many machines each blob should be on.
 const REPLICAS: usize = 3;
@@ -32,6 +32,10 @@ const COPIES_PER_PASS: usize = 256;
 const AFFINITY_SCAN: usize = 64;
 /// How long after a job is done its machine's last lines are still taken.
 const LAST_LINES_MS: u64 = 10_000;
+/// A machine that holds a blob must have been heard from this long after a
+/// job that read it failed, before the failure is believed. Longer than a
+/// live agent goes without a heartbeat.
+const ALIVE_AFTER_MS: u64 = nebula_proto::wire::HOLD_MS + 100;
 
 #[derive(Clone, Debug)]
 pub struct SchedConfig {
@@ -110,8 +114,17 @@ pub struct Tick {
     pub started: Vec<Started>,
     /// Results to agree on: cached jobs and jobs that cannot be run.
     pub finish: Vec<Report>,
+    /// Outputs no machine holds, whose jobs must run again.
+    pub reopen: Vec<Lost>,
     /// Agents that have new orders.
     pub wake: BTreeSet<String>,
+}
+
+/// A failure that may only mean the machine holding what the job read is gone.
+struct Suspect {
+    report: Report,
+    reads: Vec<BlobId>,
+    at: u64,
 }
 
 /// A free machine during one pass.
@@ -239,6 +252,10 @@ pub struct Scheduler {
     /// Jobs already looked up in the cache.
     looked: HashSet<Key>,
     missing: HashMap<Key, u64>,
+    suspects: BTreeMap<Key, Suspect>,
+    /// Since when each output of an unfinished build has had no holder, and
+    /// `None` once its job was given out to be run again.
+    gone: HashMap<(Key, BlobId), Option<u64>>,
     chains: HashMap<BuildId, Vec<u64>>,
     copied: HashMap<(BlobId, String), u64>,
     next_copy: u64,
@@ -259,6 +276,8 @@ impl Scheduler {
             proposed: HashSet::new(),
             looked: HashSet::new(),
             missing: HashMap::new(),
+            suspects: BTreeMap::new(),
+            gone: HashMap::new(),
             chains: HashMap::new(),
             copied: HashMap::new(),
             next_copy: now,
@@ -429,8 +448,8 @@ impl Scheduler {
         agent.reported = running;
     }
 
-    /// Take a result from an agent: what to agree on, if anything.
-    pub fn result(&mut self, result: &JobResult) -> Option<Report> {
+    /// Take a result from an agent: what to agree on now, if anything.
+    pub fn result(&mut self, now: u64, result: &JobResult, state: &State) -> Option<Report> {
         let key = (result.running.build, result.running.job);
         if let Some(agent) = self.agents.get_mut(&result.name) {
             agent.reported.retain(|r| (r.build, r.job) != key);
@@ -453,12 +472,102 @@ impl Scheduler {
                 self.proposed.insert(key);
             }
         }
-        Some(Report {
+        let report = Report {
             build: key.0,
             job: key.1,
             outcome: result.outcome.clone(),
             output: result.output,
-        })
+        };
+        // A job that read other jobs' outputs may have failed only because the
+        // machine holding them is gone, which is not known yet.
+        let reads = state
+            .builds
+            .get(&key.0)
+            .and_then(|b| b.needed(key.1 .0 as usize));
+        match reads {
+            Some(reads)
+                if !report.outcome.is_success()
+                    && !reads.is_empty()
+                    && self.leases.contains_key(&key) =>
+            {
+                let suspect = Suspect {
+                    report,
+                    reads,
+                    at: now,
+                };
+                self.suspects.insert(key, suspect);
+                None
+            }
+            _ => Some(report),
+        }
+    }
+
+    /// Believe the failures whose blobs are still held, and run the others
+    /// again.
+    fn judge(&mut self, now: u64, tick: &mut Tick) {
+        let keys: Vec<Key> = self.suspects.keys().copied().collect();
+        for key in keys {
+            let Some(suspect) = self.suspects.get(&key) else {
+                continue;
+            };
+            let heard = |blob: &BlobId| {
+                self.holders.get(blob).is_some_and(|names| {
+                    names.iter().any(|n| {
+                        self.agents
+                            .get(n)
+                            .is_some_and(|a| a.seen >= suspect.at + ALIVE_AFTER_MS)
+                    })
+                })
+            };
+            if suspect.reads.iter().any(|b| !self.holders.contains_key(b)) {
+                self.suspects.remove(&key);
+                self.requeue(key);
+            } else if suspect.reads.iter().all(heard)
+                || now >= suspect.at + self.config.lost_after_ms + ALIVE_AFTER_MS
+            {
+                if let Some(suspect) = self.suspects.remove(&key) {
+                    tick.finish.push(suspect.report);
+                }
+            }
+        }
+    }
+
+    /// Find the outputs of unfinished builds that no machine holds, and have
+    /// their jobs run again. An output waits a moment for a holder to report.
+    fn find_lost(&mut self, now: u64, state: &State, tick: &mut Tick) {
+        if self.in_grace(now) || self.agents.is_empty() {
+            return;
+        }
+        let mut gone = HashMap::new();
+        for (&id, build) in state.open_builds() {
+            for (i, done) in build.jobs.iter().enumerate() {
+                let Some(output) = done.as_ref().and_then(|d| d.output) else {
+                    continue;
+                };
+                if self.holders.contains_key(&output) {
+                    continue;
+                }
+                let key = (id, JobId(i as u32));
+                let mut since = self.gone.get(&(key, output)).copied().unwrap_or(Some(now));
+                if since.is_some_and(|at| now - at >= self.config.lost_after_ms / 2) {
+                    since = None;
+                    tick.reopen.push(Lost {
+                        build: id,
+                        job: key.1,
+                        output,
+                    });
+                }
+                gone.insert((key, output), since);
+            }
+        }
+        self.gone = gone;
+    }
+
+    /// The outputs given out to be run again could not be agreed on.
+    pub fn keep(&mut self, lost: &[Lost]) {
+        for lost in lost {
+            self.gone.remove(&((lost.build, lost.job), lost.output));
+        }
     }
 
     /// The results given out could not be agreed on.
@@ -554,6 +663,7 @@ impl Scheduler {
         };
         let done: Vec<Key> = self.leases.keys().filter(|k| !open(k)).copied().collect();
         for key in done {
+            self.suspects.remove(&key);
             let Some(held) = self.drop_lease(key) else {
                 continue;
             };
@@ -564,6 +674,28 @@ impl Scheduler {
             if let Some(agent) = self.agents.get_mut(&held.agent) {
                 // Cancelled, failed as unsafe, or another machine was first.
                 agent.cancel.insert(key);
+            }
+        }
+        // A job given out but not taken up whose needed output is being remade
+        // is taken back.
+        let early: Vec<Key> = self
+            .leases
+            .iter()
+            .filter(|(key, held)| {
+                !held.confirmed
+                    && !held.finished
+                    && state
+                        .builds
+                        .get(&key.0)
+                        .is_some_and(|b| b.needed(key.1 .0 as usize).is_none())
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in early {
+            if let Some(held) = self.drop_lease(key) {
+                if let Some(agent) = self.agents.get_mut(&held.agent) {
+                    agent.cancel.insert(key);
+                }
             }
         }
         self.ran
@@ -581,6 +713,8 @@ impl Scheduler {
         let mut tick = Tick::default();
         self.expire(now);
         self.settle(now, state);
+        self.judge(now, &mut tick);
+        self.find_lost(now, state, &mut tick);
         self.assign(now, state, &mut tick);
         if now >= self.next_copy && !self.in_grace(now) {
             self.next_copy = now + COPY_EVERY_MS;
@@ -690,7 +824,9 @@ impl Scheduler {
             let needs = work.requirements.get(job).unwrap_or(&none);
             let builder = work.builder(job);
             let input = work.inputs[job];
-            let needed = build.needed(job);
+            let Some(needed) = build.needed(job) else {
+                continue;
+            };
             if self.looked.insert(key) {
                 let cached = state
                     .results
@@ -715,17 +851,21 @@ impl Scheduler {
                 self.fail(key, format!("lost its machine {MAX_LOST} times"), tick);
                 continue;
             }
-            let blobs = std::iter::once(input).chain(needed.iter().copied());
-            if let Some(gone) = blobs.clone().find(|b| !self.holders.contains_key(b)) {
+            // Only an input a client uploaded cannot be made again.
+            if !self.holders.contains_key(&input) {
                 if !self.agents.is_empty() {
                     let since = *self.missing.entry(key).or_insert(now);
                     if now.saturating_sub(since) > self.config.blob_wait_ms {
-                        self.fail(key, format!("no agent holds blob {gone}"), tick);
+                        self.fail(key, format!("no agent holds its input {input}"), tick);
                     }
                 }
                 continue;
             }
             self.missing.remove(&key);
+            if needed.iter().any(|b| !self.holders.contains_key(b)) {
+                continue;
+            }
+            let blobs = std::iter::once(input).chain(needed.iter().copied());
             let class = Class {
                 lane: spec.lane,
                 set: build.set,
@@ -1005,7 +1145,9 @@ impl Scheduler {
             let Some(work) = &build.work else { continue };
             let job = key.1 .0 as usize;
             let input = work.inputs[job];
-            let needed = build.needed(job);
+            let Some(needed) = build.needed(job) else {
+                continue;
+            };
             let sources = std::iter::once(input)
                 .chain(needed.iter().copied())
                 .map(|blob| (blob, self.sources(blob)))

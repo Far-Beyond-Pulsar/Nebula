@@ -10,6 +10,8 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
+use tokio::sync::Mutex as AsyncMutex;
+
 use openraft::storage::{LogFlushed, RaftLogStorage, RaftStateMachine};
 use openraft::{
     BasicNode, Entry, EntryPayload, LogId, LogState, RaftLogReader, RaftSnapshotBuilder, Snapshot,
@@ -26,6 +28,16 @@ type StoreError = StorageError<u64>;
 /// Lock, whatever happened to whoever held it last.
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Run disk work on a thread that may block. The caller waits for it, so what
+/// raft asks to be written stays in the order it asked.
+pub async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)?
 }
 
 fn write_error(error: io::Error) -> StoreError {
@@ -62,6 +74,8 @@ fn read_file<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     }
 }
 
+/// What is in memory of the log. Raft writes one thing at a time, so the lock
+/// is never held over disk work, only over changes to this.
 struct Log {
     dir: PathBuf,
     /// Each entry with the size of its file.
@@ -71,19 +85,29 @@ struct Log {
 }
 
 impl Log {
-    fn path(&self, index: u64) -> PathBuf {
-        self.dir.join("log").join(format!("{index:020}"))
-    }
-
-    fn remove(&mut self, indexes: Vec<u64>) -> io::Result<()> {
-        for index in indexes {
-            fs::remove_file(self.path(index))?;
-            if let Some((_, size)) = self.entries.remove(&index) {
+    /// Drop `indexes` from memory and return their files, in the same order.
+    fn forget(&mut self, indexes: Vec<u64>) -> Vec<PathBuf> {
+        for index in &indexes {
+            if let Some((_, size)) = self.entries.remove(index) {
                 self.bytes -= size;
             }
         }
-        sync_dir(&self.dir.join("log"))
+        indexes
+            .into_iter()
+            .map(|i| entry_path(&self.dir, i))
+            .collect()
     }
+}
+
+fn entry_path(dir: &Path, index: u64) -> PathBuf {
+    dir.join("log").join(format!("{index:020}"))
+}
+
+fn remove_files(dir: &Path, files: Vec<PathBuf>) -> io::Result<()> {
+    for file in files {
+        fs::remove_file(file)?;
+    }
+    sync_dir(&dir.join("log"))
 }
 
 #[derive(Clone)]
@@ -147,12 +171,17 @@ impl RaftLogStorage<Types> for LogStore {
 
     async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StoreError> {
         let path = lock(&self.0).dir.join("vote");
-        write_atomic(&path, &encode(vote)).map_err(write_error)
+        let bytes = encode(vote);
+        blocking(move || write_atomic(&path, &bytes))
+            .await
+            .map_err(write_error)
     }
 
     async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StoreError> {
         let path = lock(&self.0).dir.join("vote");
-        read_file(&path).map_err(|e| StorageIOError::read_vote(&e).into())
+        blocking(move || read_file(&path))
+            .await
+            .map_err(|e| StorageIOError::read_vote(&e).into())
     }
 
     async fn append<I>(&mut self, entries: I, callback: LogFlushed<Types>) -> Result<(), StoreError>
@@ -160,43 +189,70 @@ impl RaftLogStorage<Types> for LogStore {
         I: IntoIterator<Item = Entry<Types>> + Send,
         I::IntoIter: Send,
     {
+        let dir = lock(&self.0).dir.clone();
+        let entries: Vec<Entry<Types>> = entries.into_iter().collect();
+        let written = blocking(move || {
+            let mut written = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let bytes = encode(&entry);
+                write_new(&entry_path(&dir, entry.log_id.index), &bytes)?;
+                written.push((entry, bytes.len()));
+            }
+            sync_dir(&dir.join("log"))?;
+            Ok(written)
+        })
+        .await
+        .map_err(write_error)?;
         let mut log = lock(&self.0);
-        for entry in entries {
-            let bytes = encode(&entry);
-            let index = entry.log_id.index;
-            write_new(&log.path(index), &bytes).map_err(write_error)?;
-            log.bytes += bytes.len();
-            if let Some((_, old)) = log.entries.insert(index, (entry, bytes.len())) {
+        for (entry, size) in written {
+            log.bytes += size;
+            if let Some((_, old)) = log.entries.insert(entry.log_id.index, (entry, size)) {
                 log.bytes -= old;
             }
         }
-        sync_dir(&log.dir.join("log")).map_err(write_error)?;
+        drop(log);
         callback.log_io_completed(Ok(()));
         Ok(())
     }
 
     async fn truncate(&mut self, log_id: LogId<u64>) -> Result<(), StoreError> {
-        let mut log = lock(&self.0);
-        // Newest first, so that a crash leaves no hole.
-        let gone = log
-            .entries
-            .range(log_id.index..)
-            .map(|(&i, _)| i)
-            .rev()
-            .collect();
-        log.remove(gone).map_err(write_error)
+        let (dir, files) = {
+            let mut log = lock(&self.0);
+            // Newest first, so that a crash leaves no hole.
+            let gone = log
+                .entries
+                .range(log_id.index..)
+                .map(|(&i, _)| i)
+                .rev()
+                .collect();
+            (log.dir.clone(), log.forget(gone))
+        };
+        blocking(move || remove_files(&dir, files))
+            .await
+            .map_err(write_error)
     }
 
     async fn purge(&mut self, log_id: LogId<u64>) -> Result<(), StoreError> {
-        let mut log = lock(&self.0);
-        write_atomic(&log.dir.join("purged"), &encode(&log_id)).map_err(write_error)?;
-        log.purged = Some(log_id);
-        let gone = log
-            .entries
-            .range(..=log_id.index)
-            .map(|(&i, _)| i)
-            .collect();
-        log.remove(gone).map_err(write_error)
+        let dir = lock(&self.0).dir.clone();
+        // That it is purged is on disk before any entry goes.
+        let path = dir.join("purged");
+        let bytes = encode(&log_id);
+        blocking(move || write_atomic(&path, &bytes))
+            .await
+            .map_err(write_error)?;
+        let files = {
+            let mut log = lock(&self.0);
+            log.purged = Some(log_id);
+            let gone = log
+                .entries
+                .range(..=log_id.index)
+                .map(|(&i, _)| i)
+                .collect();
+            log.forget(gone)
+        };
+        blocking(move || remove_files(&dir, files))
+            .await
+            .map_err(write_error)
     }
 }
 
@@ -208,7 +264,9 @@ pub struct StateMachine {
     state: Arc<RwLock<State>>,
     applied: Option<LogId<u64>>,
     membership: StoredMembership<u64, BasicNode>,
-    snapshot: Arc<Mutex<Option<Saved>>>,
+    /// Held while the snapshot file is written, so that an older one never
+    /// replaces a newer one.
+    snapshot: Arc<AsyncMutex<Option<Saved>>>,
 }
 
 impl StateMachine {
@@ -225,18 +283,16 @@ impl StateMachine {
             snapshot: Arc::default(),
         };
         if let Some((meta, data)) = &saved {
-            machine.load(meta, data)?;
+            machine.load(meta, decode(data)?);
         }
-        *lock(&machine.snapshot) = saved;
+        machine.snapshot = Arc::new(AsyncMutex::new(saved));
         Ok(machine)
     }
 
-    fn load(&mut self, meta: &SnapshotMeta<u64, BasicNode>, data: &[u8]) -> io::Result<()> {
-        let state = decode(data)?;
+    fn load(&mut self, meta: &SnapshotMeta<u64, BasicNode>, state: State) {
         *self.state.write().unwrap_or_else(PoisonError::into_inner) = state;
         self.applied = meta.last_log_id;
         self.membership = meta.last_membership.clone();
-        Ok(())
     }
 }
 
@@ -245,7 +301,7 @@ pub struct SnapshotBuilder {
     state: State,
     applied: Option<LogId<u64>>,
     membership: StoredMembership<u64, BasicNode>,
-    snapshot: Arc<Mutex<Option<Saved>>>,
+    snapshot: Arc<AsyncMutex<Option<Saved>>>,
 }
 
 fn as_snapshot((meta, data): Saved) -> Snapshot<Types> {
@@ -257,25 +313,29 @@ fn as_snapshot((meta, data): Saved) -> Snapshot<Types> {
 
 impl RaftSnapshotBuilder<Types> for SnapshotBuilder {
     async fn build_snapshot(&mut self) -> Result<Snapshot<Types>, StoreError> {
-        let data = encode(&self.state);
+        let state = std::mem::take(&mut self.state);
         let last = self.applied.map_or(0, |id| id.index);
-        let saved = (
-            SnapshotMeta {
-                last_log_id: self.applied,
-                last_membership: self.membership.clone(),
-                snapshot_id: format!("{last}"),
-            },
-            data,
-        );
-        let mut current = lock(&self.snapshot);
-        // One installed while this was built is newer.
-        if current
-            .as_ref()
-            .is_none_or(|(m, _)| m.last_log_id <= self.applied)
-        {
-            write_atomic(&self.dir.join("snapshot"), &encode(&saved)).map_err(write_error)?;
-            *current = Some(saved.clone());
-        }
+        let meta = SnapshotMeta {
+            last_log_id: self.applied,
+            last_membership: self.membership.clone(),
+            snapshot_id: format!("{last}"),
+        };
+        let mut current = self.snapshot.clone().lock_owned().await;
+        let path = self.dir.join("snapshot");
+        let saved = blocking(move || {
+            let saved = (meta, encode(&state));
+            // One installed since the state was taken is newer.
+            if current
+                .as_ref()
+                .is_none_or(|(m, _)| m.last_log_id <= saved.0.last_log_id)
+            {
+                write_atomic(&path, &encode(&saved))?;
+                *current = Some(saved.clone());
+            }
+            Ok(saved)
+        })
+        .await
+        .map_err(write_error)?;
         Ok(as_snapshot(saved))
     }
 }
@@ -334,14 +394,21 @@ impl RaftStateMachine<Types> for StateMachine {
         snapshot: Box<Cursor<Vec<u8>>>,
     ) -> Result<(), StoreError> {
         let saved = (meta.clone(), snapshot.into_inner());
-        write_atomic(&self.dir.join("snapshot"), &encode(&saved)).map_err(write_error)?;
-        self.load(meta, &saved.1)
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
-        *lock(&self.snapshot) = Some(saved);
+        let mut current = self.snapshot.clone().lock_owned().await;
+        let path = self.dir.join("snapshot");
+        let state = blocking(move || {
+            write_atomic(&path, &encode(&saved))?;
+            let state = decode(&saved.1)?;
+            *current = Some(saved);
+            Ok(state)
+        })
+        .await
+        .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+        self.load(meta, state);
         Ok(())
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<Types>>, StoreError> {
-        Ok(lock(&self.snapshot).clone().map(as_snapshot))
+        Ok(self.snapshot.lock().await.clone().map(as_snapshot))
     }
 }

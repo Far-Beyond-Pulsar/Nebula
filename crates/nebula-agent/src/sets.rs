@@ -239,7 +239,11 @@ async fn sync(shared: &Shared, info: &SetInfo, require: bool, dir: &Path) -> Res
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for file in files {
         let _pin = shared.store.pin(file.blob);
-        let from = shared.blobs.fetch(&shared.cluster, file.blob, &[]).await?;
+        let from = shared
+            .blobs
+            .fetch(&shared.cluster, file.blob, &[])
+            .await
+            .map_err(|e| e.message)?;
         let to = dir.join(&file.name);
         if fs::hard_link(&from, &to).is_err() {
             fs::copy(&from, &to).map_err(|e| e.to_string())?;

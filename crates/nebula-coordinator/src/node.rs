@@ -27,9 +27,9 @@ use crate::peer::{Network, Peer, PeerReply, PeerRequest};
 use crate::raft::Raft;
 use crate::sched::{Need, SchedConfig, Scheduler};
 use crate::state::{
-    encoded_size, Applied, Command, Report, State, MAX_BUILD_JOBS, MAX_SUBMISSION_BYTES,
+    encoded_size, Applied, Command, Lost, Report, State, MAX_BUILD_JOBS, MAX_SUBMISSION_BYTES,
 };
-use crate::store::{lock, LogStore, StateMachine};
+use crate::store::{blocking, lock, LogStore, StateMachine};
 
 /// How long a change may take to be agreed on before it counts as no quorum.
 const PROPOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -130,6 +130,7 @@ struct Node {
     /// When each other coordinator last answered.
     alive: Mutex<BTreeMap<u64, Instant>>,
     proposals: mpsc::UnboundedSender<Proposal>,
+    reopenings: mpsc::UnboundedSender<Vec<Lost>>,
     started: Instant,
     boot: u64,
     stopped: AtomicBool,
@@ -243,6 +244,18 @@ impl Node {
         }
     }
 
+    /// Agree that jobs whose outputs are lost run again.
+    async fn reopener(self: Arc<Self>, mut reopenings: mpsc::UnboundedReceiver<Vec<Lost>>) {
+        while let Some(lost) = reopenings.recv().await {
+            tracing::info!(outputs = lost.len(), "making lost outputs again");
+            if self.propose(Command::Reopen(lost.clone())).await.is_err() {
+                if let Some(session) = lock(&self.core).session.as_mut() {
+                    session.scheduler.keep(&lost);
+                }
+            }
+        }
+    }
+
     /// One pass of the leader's work.
     fn pass(&self) {
         let Ok(mut core) = self.session() else {
@@ -253,41 +266,13 @@ impl Node {
         let now = self.now();
         let Core { session, events } = &mut *core;
         let Some(session) = session else { return };
-        let term = session.scheduler.term();
-        let tick = session.scheduler.tick(now, &state);
-        let mut changed = false;
-        let at_ns = now_ns();
-        for start in tick.started {
-            let log = events.log(start.build, now);
-            let machine = log.machine(&start.machine);
-            let kind = EventKind::Started {
-                machine,
-                lane: start.lane,
-                index: start.index,
-            };
-            log.append(term, at_ns, start.job, kind);
-            changed = true;
-        }
+        let (tick, changed) = events.record(&mut session.scheduler, &state, now, now_ns());
         if !tick.finish.is_empty() {
             let _ = self.proposals.send((tick.finish, None));
         }
-        // Tell every outcome that has no event here, whether it was just agreed
-        // on or an earlier leader's event for it never arrived.
-        events.logs.retain(|id, _| state.builds.contains_key(id));
-        for (&id, build) in &state.builds {
-            let log = events.log(id, now);
-            if log.finished_count >= build.done {
-                continue;
-            }
-            for (job, done) in build.jobs.iter().enumerate() {
-                if let Some(done) = done.as_ref().filter(|_| !log.has_finished(job)) {
-                    let kind = EventKind::Finished(done.outcome.clone());
-                    log.append(term, at_ns, JobId(job as u32), kind);
-                    changed = true;
-                }
-            }
+        if !tick.reopen.is_empty() {
+            let _ = self.reopenings.send(tick.reopen);
         }
-        events.trim();
         for name in &tick.wake {
             session.ring(name);
         }
@@ -353,7 +338,7 @@ impl Node {
             }
             let (builds, next) = lock(&self.core).events.batch(&cursors);
             let more = !builds.is_empty();
-            let bytes = encode(&PeerRequest::Events { term, builds });
+            let bytes = encode(&PeerRequest::Events { term, boot, builds });
             let Ok(Ok(PeerReply::Events {
                 boot: theirs,
                 taken,
@@ -381,13 +366,16 @@ impl Node {
             PeerRequest::Snapshot(rpc) => {
                 PeerReply::Snapshot(self.raft.install_snapshot(rpc).await)
             }
-            PeerRequest::Events { term, builds } => {
+            PeerRequest::Events { term, boot, builds } => {
                 let (current, leader) = {
                     let metrics = self.raft.metrics();
                     let m = metrics.borrow();
                     (m.current_term, m.state == ServerState::Leader)
                 };
-                let taken = term >= current && !leader;
+                // A batch that follows on what an earlier run of this node
+                // held would leave a hole.
+                let follows = boot.is_none_or(|boot| boot == self.boot);
+                let taken = term >= current && !leader && follows;
                 if taken {
                     let now = self.now();
                     lock(&self.core).events.mirror(builds, now);
@@ -730,7 +718,7 @@ impl Node {
             if !open {
                 return Ok(Response::Ok);
             }
-            session.scheduler.result(&result)
+            session.scheduler.result(self.now(), &result, &self.state())
         };
         let Some(report) = report else {
             return Ok(Response::Ok);
@@ -839,8 +827,10 @@ impl Coordinator {
         .map_err(|e| StartError::Config(e.to_string()))?;
         let state = Arc::new(RwLock::new(State::default()));
         let dir = config.data_dir.join("raft");
-        let machine = StateMachine::open(&dir, state.clone())?;
-        let log = LogStore::open(&dir)?;
+        let (machine, log) = {
+            let state = state.clone();
+            blocking(move || Ok((StateMachine::open(&dir, state)?, LogStore::open(&dir)?))).await?
+        };
         let raft = Raft::new(
             config.id,
             Arc::new(raft_config),
@@ -867,6 +857,7 @@ impl Coordinator {
         }
         tracing::info!(id = config.id, protocol = PROTOCOL, "coordinator started");
         let (proposals, proposed) = mpsc::unbounded_channel();
+        let (reopenings, reopened) = mpsc::unbounded_channel();
         let keys = config.keys.clone();
         let node = Arc::new(Node {
             config,
@@ -881,6 +872,7 @@ impl Coordinator {
             changed: watch::Sender::new(0),
             alive: Mutex::default(),
             proposals,
+            reopenings,
             started: Instant::now(),
             boot: BuildId::new().0.as_u64_pair().0,
             stopped: AtomicBool::new(false),
@@ -889,6 +881,7 @@ impl Coordinator {
         tasks.spawn(nebula_net::serve(listener, keys, node.clone()));
         tasks.spawn(node.clone().lead());
         tasks.spawn(node.clone().proposer(proposed));
+        tasks.spawn(node.clone().reopener(reopened));
         for (&id, addr) in &node.config.peers {
             if id != node.config.id {
                 tasks.spawn(node.clone().copy_to(id, addr.clone()));

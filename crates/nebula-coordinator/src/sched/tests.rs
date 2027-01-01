@@ -109,14 +109,13 @@ fn finish(state: &mut State, sched: &mut Scheduler, started: &Started, output: &
         lane: started.lane,
         index: started.index,
     };
-    let report = sched
-        .result(&JobResult {
-            name: started.machine.clone(),
-            running,
-            outcome: Outcome::Succeeded,
-            output: Some(BlobId::of(output)),
-        })
-        .unwrap();
+    let result = JobResult {
+        name: started.machine.clone(),
+        running,
+        outcome: Outcome::Succeeded,
+        output: Some(BlobId::of(output)),
+    };
+    let report = sched.result(0, &result, state).unwrap();
     state.apply(TERM, Command::Finish(vec![report]));
 }
 
@@ -386,8 +385,104 @@ fn a_machine_the_job_was_taken_from_cannot_fail_it() {
         outcome: Outcome::Failed("stopped".into()),
         output: None,
     };
-    assert_eq!(sched.result(&result), None);
+    assert_eq!(sched.result(1_200, &result, &state), None);
     // A success is the same whoever made it.
     result.outcome = Outcome::Succeeded;
-    assert!(sched.result(&result).is_some());
+    assert!(sched.result(1_200, &result, &state).is_some());
+}
+
+/// A chain of three with its first two done by `w1`, which then dies.
+fn lose_the_maker() -> (State, Scheduler, BuildId, u64) {
+    let mut state = State::default();
+    let build = submit(&mut state, TERM, &[(&[], 1), (&[0], 1), (&[1], 1)]);
+    let mut sched = scheduler(&state, vec![agent("keeper", 0), agent("w1", 1)]);
+    for output in [b"0", b"1"] {
+        let tick = sched.tick(0, &state);
+        finish(&mut state, &mut sched, &tick.started[0], output);
+    }
+    assert_eq!(sched.tick(0, &state).started[0].job, JobId(2));
+    let mut now = 0;
+    while now < 1_800 {
+        now += 300;
+        sched.heartbeat(now, &beat("keeper", Vec::new()), &state);
+        let tick = sched.tick(now, &state);
+        if !tick.reopen.is_empty() {
+            state.apply(TERM, Command::Reopen(tick.reopen));
+        }
+    }
+    (state, sched, build, now)
+}
+
+#[test]
+fn lost_outputs_are_made_again_from_the_start_of_the_chain() {
+    let (mut state, mut sched, build, now) = lose_the_maker();
+    assert_eq!(state.builds[&build].done, 0);
+    sched.register(now, agent("w2", 1), &state);
+    for (job, output) in [(0, b"0"), (1, b"1"), (2, b"2")] {
+        let tick = sched.tick(now, &state);
+        assert_eq!(tick.started.len(), 1);
+        assert_eq!(tick.started[0].job, JobId(job));
+        finish(&mut state, &mut sched, &tick.started[0], output);
+    }
+    assert!(state.builds[&build].finished.is_some());
+}
+
+#[test]
+fn only_a_lost_input_of_a_client_fails_the_job() {
+    let (mut state, mut sched, build, mut now) = lose_the_maker();
+    let mut empty = beat("keeper", Vec::new());
+    empty.dropped_blobs = vec![input(0)];
+    sched.heartbeat(now, &empty, &state);
+    sched.register(now, agent("w2", 1), &state);
+    let mut failed = Vec::new();
+    for _ in 0..30 {
+        now += 300;
+        for name in ["keeper", "w2"] {
+            sched.heartbeat(now, &beat(name, Vec::new()), &state);
+        }
+        failed.extend(sched.tick(now, &state).finish);
+    }
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].job, JobId(0));
+    state.apply(TERM, Command::Finish(failed));
+    assert_eq!(state.builds[&build].failed, 3);
+}
+
+#[test]
+fn a_failure_from_reading_a_dead_machine_is_not_believed() {
+    let mut state = State::default();
+    let build = submit(&mut state, TERM, &[(&[], 1), (&[0], 1)]);
+    let mut sched = scheduler(&state, vec![agent("keeper", 0), agent("maker", 1)]);
+    let tick = sched.tick(0, &state);
+    finish(&mut state, &mut sched, &tick.started[0], b"0");
+    let mut reader = agent("reader", 1);
+    reader.blobs = vec![input(1)];
+    sched.register(0, reader, &state);
+    let mut paused = beat("maker", Vec::new());
+    paused.paused = true;
+    sched.heartbeat(0, &paused, &state);
+    let tick = sched.tick(0, &state);
+    let started = &tick.started[0];
+    assert_eq!(started.machine, "reader");
+    let result = JobResult {
+        name: "reader".into(),
+        running: Running {
+            build,
+            job: started.job,
+            term: TERM,
+            lane: started.lane,
+            index: started.index,
+        },
+        outcome: Outcome::Failed("cannot fetch".into()),
+        output: None,
+    };
+    assert_eq!(sched.result(0, &result, &state), None);
+    // The maker is never heard again.
+    for now in [600, 1_200] {
+        for name in ["keeper", "reader"] {
+            sched.heartbeat(now, &beat(name, Vec::new()), &state);
+        }
+        assert!(sched.tick(now, &state).finish.is_empty());
+    }
+    assert_eq!(sched.runner(build, JobId(1)), None);
 }

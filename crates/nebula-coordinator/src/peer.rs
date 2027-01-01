@@ -33,8 +33,11 @@ pub enum PeerRequest {
     Vote(VoteRequest<u64>),
     Snapshot(InstallSnapshotRequest<Types>),
     /// Part of the events, from the leader of `term`.
+    /// `boot` is what the follower last answered, if the batch follows on what
+    /// it was sent before.
     Events {
         term: u64,
+        boot: Option<u64>,
         builds: Vec<BuildEvents>,
     },
 }

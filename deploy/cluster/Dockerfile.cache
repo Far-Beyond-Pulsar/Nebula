@@ -1,0 +1,18 @@
+# The shared cache of `deploy/cache` for the cluster test: a Garnet node, and
+# the one-off job that joins six of them. The build context is the repository.
+# ghcr.io/microsoft/garnet cannot be pulled everywhere, so Garnet comes from
+# Microsoft's NuGet package, as in deploy/cache/Dockerfile.nuget.
+
+FROM rust:1.99-bookworm AS package
+ADD --checksum=sha256:b887428c87074a0ab8c5646771b28c38d905fd679472aa19d37d4f8eb87127bc https://api.nuget.org/v3-flatcontainer/garnet-server/2.2.14/garnet-server.2.2.14.nupkg /garnet.nupkg
+RUN unzip -q /garnet.nupkg 'tools/net10.0/any/*' -d /unpacked
+
+FROM redis:7-alpine AS form
+COPY deploy/cache/form-cluster.sh /form-cluster.sh
+ENTRYPOINT ["sh", "/form-cluster.sh"]
+
+FROM mcr.microsoft.com/dotnet/runtime:10.0 AS node
+COPY --from=package /unpacked/tools/net10.0/any /app
+COPY deploy/cache/garnet.conf /etc/nebula/garnet.conf
+WORKDIR /app
+ENTRYPOINT ["dotnet", "/app/GarnetServer.dll"]

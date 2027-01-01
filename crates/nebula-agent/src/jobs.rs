@@ -12,6 +12,7 @@ use nebula_proto::wire::{AgentEvent, JobResult, Lease, Request, Response, Runnin
 use nebula_proto::{BlobId, BuildId, EventKind, JobId, LaneKind, Outcome, Step};
 use tokio::task::AbortHandle;
 
+use crate::blobs::Unfetched;
 use crate::store::Pin;
 use crate::{lock, Builtin, BuiltinJob, Shared};
 
@@ -128,6 +129,32 @@ struct Files {
     _pins: Vec<Pin>,
 }
 
+/// Why a job made no output.
+enum Ended {
+    /// It failed, and the leader is told so.
+    Failed(String),
+    /// This machine could not get what the job reads. That says nothing about
+    /// the job, so no result is sent: the leader misses it from the jobs held
+    /// here and gives it out again.
+    GivenUp(String),
+}
+
+impl From<String> for Ended {
+    fn from(error: String) -> Self {
+        Ended::Failed(error)
+    }
+}
+
+impl From<Unfetched> for Ended {
+    fn from(error: Unfetched) -> Self {
+        if error.away {
+            Ended::GivenUp(error.message)
+        } else {
+            Ended::Failed(error.message)
+        }
+    }
+}
+
 async fn run(shared: Arc<Shared>, lease: Lease) {
     let key = (lease.running.build, lease.running.job);
     let report = Arc::new(Report {
@@ -138,14 +165,20 @@ async fn run(shared: Arc<Shared>, lease: Lease) {
     // The output stays pinned until a leader has the result.
     let (outcome, output, _pin) = match execute(&report, &lease).await {
         Ok((blob, pin)) => (Outcome::Succeeded, Some(blob), Some(pin)),
-        Err(error) => (Outcome::Failed(error), None, None),
+        Err(Ended::Failed(error)) => (Outcome::Failed(error), None, None),
+        Err(Ended::GivenUp(why)) => {
+            tracing::warn!(build = %key.0, job = key.1 .0, "giving the job up: {why}");
+            lock(&shared.jobs).remove(&key);
+            shared.outbox.poke();
+            return;
+        }
     };
     deliver(&shared, key, outcome, output).await;
     lock(&shared.jobs).remove(&key);
     shared.outbox.poke();
 }
 
-async fn fetch_files(shared: &Shared, lease: &Lease) -> Result<Files, String> {
+async fn fetch_files(shared: &Shared, lease: &Lease) -> Result<Files, Ended> {
     let blobs: Vec<BlobId> = std::iter::once(lease.input)
         .chain(lease.needed.iter().copied())
         .collect();
@@ -173,7 +206,7 @@ async fn fetch_files(shared: &Shared, lease: &Lease) -> Result<Files, String> {
     })
 }
 
-async fn execute(report: &Arc<Report>, lease: &Lease) -> Result<(BlobId, Pin), String> {
+async fn execute(report: &Arc<Report>, lease: &Lease) -> Result<(BlobId, Pin), Ended> {
     let shared = &report.shared;
     report.step(Step::Fetch);
     let files = fetch_files(shared, lease).await?;
@@ -192,7 +225,7 @@ async fn execute(report: &Arc<Report>, lease: &Lease) -> Result<(BlobId, Pin), S
     };
     report.step(Step::Upload);
     let store = shared.store.clone();
-    tokio::task::spawn_blocking(move || {
+    let output = tokio::task::spawn_blocking(move || {
         let temp = store.temp_path();
         std::fs::rename(&files.output, &temp)
             .map_err(|e| format!("the builder wrote no output: {e}"))?;
@@ -203,7 +236,8 @@ async fn execute(report: &Arc<Report>, lease: &Lease) -> Result<(BlobId, Pin), S
         Ok((blob, pin))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    output.map_err(Ended::Failed)
 }
 
 /// Raises a flag when the job's task ends, also by being cancelled.
@@ -220,7 +254,7 @@ async fn run_builtin(
     builtin: Arc<dyn Builtin>,
     files: Files,
     gpu: Option<u32>,
-) -> Result<Files, String> {
+) -> Result<Files, Ended> {
     let cancel = Cancel(Arc::default());
     let cancelled = cancel.0.clone();
     let report = report.clone();
@@ -234,24 +268,37 @@ async fn run_builtin(
             crate::machine::low_thread_priority();
             let shared = &report.shared;
             let pins = RefCell::new(Vec::new());
+            // Why a fetch failed, if the machines that have a blob were away.
+            let away = RefCell::new(None);
             let outcome = builtin.run(BuiltinJob {
                 input: &files.input,
                 needed: &files.needed,
                 output: &files.output,
                 fetch: &|blob| {
                     pins.borrow_mut().push(shared.store.pin(blob));
-                    runtime.block_on(shared.blobs.fetch(&shared.cluster, blob, &[]))
+                    runtime
+                        .block_on(shared.blobs.fetch(&shared.cluster, blob, &[]))
+                        .map_err(|error| {
+                            if error.away {
+                                *away.borrow_mut() = Some(error.message.clone());
+                            }
+                            error.message
+                        })
                 },
                 log: &|line| report.log(line),
                 cancelled: &cancelled,
                 gpu,
             });
-            let _ = done.send(outcome.map(|()| files));
+            let _ = done.send(match (outcome, away.take()) {
+                (Ok(()), _) => Ok(files),
+                (Err(_), Some(why)) => Err(Ended::GivenUp(why)),
+                (Err(error), None) => Err(Ended::Failed(error)),
+            });
         })
         .map_err(|e| e.to_string())?;
     result
         .await
-        .map_err(|_| "the builder crashed".to_string())?
+        .map_err(|_| Ended::Failed("the builder crashed".to_string()))?
 }
 
 async fn run_hosted(

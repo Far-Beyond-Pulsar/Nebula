@@ -1,0 +1,12 @@
+# For building behind a proxy with its own certificate authority. run.sh and
+# run.ps1 add this file when NEBULA_BUILD_CA names the certificate file.
+services:
+  test:
+    build:
+      network: host
+      args:
+        HTTPS_PROXY: ${HTTPS_PROXY:-}
+      secrets: [ca]
+secrets:
+  ca:
+    file: ${NEBULA_BUILD_CA}

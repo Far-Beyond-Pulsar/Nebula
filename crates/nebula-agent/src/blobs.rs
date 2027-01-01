@@ -43,6 +43,34 @@ impl Handler for Server {
     }
 }
 
+/// Why a blob could not be brought here.
+pub(crate) struct Unfetched {
+    pub message: String,
+    /// The machines that have it could not give it: nothing is wrong with the
+    /// blob or with this machine, and it may work later or elsewhere.
+    pub away: bool,
+}
+
+impl std::fmt::Display for Unfetched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+fn away(message: impl ToString) -> Unfetched {
+    Unfetched {
+        message: message.to_string(),
+        away: true,
+    }
+}
+
+fn here(message: impl ToString) -> Unfetched {
+    Unfetched {
+        message: message.to_string(),
+        away: false,
+    }
+}
+
 /// Brings blobs from other agents into the store.
 pub(crate) struct Fetcher {
     store: Arc<Store>,
@@ -77,7 +105,7 @@ impl Fetcher {
         cluster: &Cluster,
         blob: BlobId,
         sources: &[String],
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, Unfetched> {
         let turn = lock(&self.under_way).entry(blob).or_default().clone();
         let _turn = turn.lock().await;
         let result = self.fetch_alone(cluster, blob, sources).await;
@@ -90,8 +118,8 @@ impl Fetcher {
         cluster: &Cluster,
         blob: BlobId,
         sources: &[String],
-    ) -> Result<PathBuf, String> {
-        let mut last = "nobody holds it".to_string();
+    ) -> Result<PathBuf, Unfetched> {
+        let mut last = away("nobody holds it");
         let mut addresses = sources.to_vec();
         for attempt in 0..3 {
             if let Some(path) = self.stored(blob).await {
@@ -118,14 +146,22 @@ impl Fetcher {
                 }
                 match self.download(address, blob).await {
                     Ok(path) => return Ok(path),
-                    Err(error) => last = format!("{address}: {error}"),
+                    Err(error) => {
+                        last = Unfetched {
+                            message: format!("{address}: {error}"),
+                            ..error
+                        }
+                    }
                 }
             }
         }
-        Err(format!("cannot fetch blob {blob}: {last}"))
+        Err(Unfetched {
+            message: format!("cannot fetch blob {blob}: {last}"),
+            ..last
+        })
     }
 
-    async fn download(&self, address: &str, blob: BlobId) -> Result<PathBuf, String> {
+    async fn download(&self, address: &str, blob: BlobId) -> Result<PathBuf, Unfetched> {
         let temp = self.store.temp_path();
         let result = self.download_to(address, blob, &temp).await;
         if result.is_err() {
@@ -139,25 +175,25 @@ impl Fetcher {
         address: &str,
         blob: BlobId,
         temp: &std::path::Path,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, Unfetched> {
         let mut conn = Conn::connect(address, Role::Agent, &self.key)
             .await
-            .map_err(|e| e.to_string())?;
-        let mut file = std::fs::File::create(temp).map_err(|e| e.to_string())?;
+            .map_err(away)?;
+        let mut file = std::fs::File::create(temp).map_err(here)?;
         let mut offset = 0;
         loop {
             let request = Request::GetBlob { blob, offset };
             let (total, data) = match Cluster::exchange(&mut conn, &request).await {
                 Ok(Response::Blob { total, data }) => (total, data),
-                Ok(Response::Error(error)) => return Err(error),
-                Ok(_) => return Err("an unexpected answer".into()),
-                Err(error) => return Err(error.to_string()),
+                Ok(Response::Error(error)) => return Err(away(error)),
+                Ok(_) => return Err(here("an unexpected answer")),
+                Err(error) => return Err(away(error)),
             };
             offset += data.len() as u64;
             if total > self.store.limit() || offset > total || (data.is_empty() && offset < total) {
-                return Err("the blob does not fit".into());
+                return Err(here("the blob does not fit"));
             }
-            file.write_all(&data).map_err(|e| e.to_string())?;
+            file.write_all(&data).map_err(here)?;
             if offset == total {
                 break;
             }
@@ -166,10 +202,10 @@ impl Fetcher {
         let store = self.store.clone();
         let temp = temp.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            store.adopt(&temp, Some(blob)).map_err(|e| e.to_string())?;
-            store.get(blob).ok_or_else(|| "removed at once".to_string())
+            store.adopt(&temp, Some(blob)).map_err(here)?;
+            store.get(blob).ok_or_else(|| here("removed at once"))
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(here)?
     }
 }

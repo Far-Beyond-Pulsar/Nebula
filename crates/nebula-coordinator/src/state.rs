@@ -29,6 +29,8 @@ const MAX_FINISHED_JOBS: usize = 500_000;
 pub const MAX_RESULTS: usize = 50_000;
 /// The longest failure message kept.
 const MAX_MESSAGE_BYTES: usize = 512;
+/// How often a job runs again because its output was lost, before it fails.
+const MAX_REBUILDS: u32 = 3;
 
 /// A change to the state, as it is written in the log.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,6 +43,8 @@ pub enum Command {
     },
     /// Results of jobs. Results for jobs that are done already are ignored.
     Finish(Vec<Report>),
+    /// No machine holds these outputs any more: run their jobs again.
+    Reopen(Vec<Lost>),
     Cancel(BuildId),
     ChangePlugins(Box<PluginChange>),
     SetSettings(Settings),
@@ -53,6 +57,14 @@ pub struct Report {
     pub job: JobId,
     pub outcome: Outcome,
     pub output: Option<BlobId>,
+}
+
+/// The output of a done job that no machine holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lost {
+    pub build: BuildId,
+    pub job: JobId,
+    pub output: BlobId,
 }
 
 /// What applying a command did.
@@ -113,6 +125,8 @@ pub struct Build {
     /// How many of `jobs` are done, and of those how many did not succeed.
     pub done: u32,
     pub failed: u32,
+    /// How often each job was run again because its output was lost.
+    pub rebuilds: BTreeMap<u32, u32>,
 }
 
 impl Build {
@@ -122,16 +136,14 @@ impl Build {
         self.jobs[job] = Some(Done { outcome, output });
     }
 
-    /// The outputs of the jobs `job` needs, in their order.
-    pub fn needed(&self, job: usize) -> Vec<BlobId> {
-        let Some(work) = &self.work else {
-            return Vec::new();
-        };
-        work.graph.jobs()[job]
-            .needs
-            .iter()
-            .filter_map(|need| self.jobs[need.0 as usize].as_ref()?.output)
-            .collect()
+    /// The outputs of the jobs `job` needs, in their order. `None` while one
+    /// of them is not done, as when it runs again to remake its output.
+    pub fn needed(&self, job: usize) -> Option<Vec<BlobId>> {
+        let mut outputs = Vec::new();
+        for need in &self.work.as_ref()?.graph.jobs()[job].needs {
+            outputs.extend(self.jobs[need.0 as usize].as_ref()?.output);
+        }
+        Some(outputs)
     }
 }
 
@@ -206,6 +218,12 @@ impl State {
                 }
                 Applied::Done
             }
+            Command::Reopen(lost) => {
+                for lost in lost {
+                    self.reopen(lost);
+                }
+                Applied::Done
+            }
             Command::Cancel(build) => {
                 if !self.builds.contains_key(&build) {
                     return Applied::Error("unknown build".into());
@@ -260,10 +278,40 @@ impl State {
                 }),
                 done: 0,
                 failed: 0,
+                rebuilds: BTreeMap::new(),
             },
         );
         self.settle(id);
         Applied::Accepted { set }
+    }
+
+    fn reopen(&mut self, lost: Lost) {
+        let Some(build) = self.builds.get_mut(&lost.build) else {
+            return;
+        };
+        let job = lost.job.0 as usize;
+        let same = build
+            .jobs
+            .get(job)
+            .and_then(Option::as_ref)
+            .is_some_and(|done| done.output == Some(lost.output));
+        if build.finished.is_some() || !same {
+            return;
+        }
+        // Only a job that succeeded has an output, so `failed` stays.
+        build.jobs[job] = None;
+        build.done -= 1;
+        let times = build.rebuilds.entry(lost.job.0).or_default();
+        *times += 1;
+        let times = *times;
+        if times > MAX_REBUILDS {
+            self.finish(Report {
+                build: lost.build,
+                job: lost.job,
+                outcome: Outcome::Failed(format!("its output was lost {times} times")),
+                output: None,
+            });
+        }
     }
 
     fn finish(&mut self, report: Report) {
@@ -282,9 +330,9 @@ impl State {
         let output = report.output.filter(|_| success);
         build.end(job, outcome, output);
         let mut cached = None;
-        if let (Some(output), Some(work)) = (output, &build.work) {
+        if let (Some(output), Some(work), Some(needed)) = (output, &build.work, build.needed(job)) {
             let builder = work.builder(job);
-            let key = result_key(&builder, work.inputs[job], &build.needed(job));
+            let key = result_key(&builder, work.inputs[job], &needed);
             cached = Some((key, Cached { builder, output }));
         }
         if !success {

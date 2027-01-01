@@ -137,6 +137,9 @@ struct Seen {
     copies: Vec<BlobId>,
     ready_set: u64,
     held_sets: Vec<u64>,
+    /// Ignore orders to copy blobs.
+    no_copies: bool,
+    dead: bool,
 }
 
 struct Agent {
@@ -146,6 +149,7 @@ struct Agent {
 
 impl Drop for Agent {
     fn drop(&mut self) {
+        self.seen.lock().unwrap().dead = true;
         self.task.abort();
     }
 }
@@ -240,7 +244,12 @@ fn obey(
         }
     }
     seen.held_sets.retain(|s| !orders.forget_sets.contains(s));
-    for (blob, _) in orders.copy {
+    let copies = if seen.no_copies {
+        Vec::new()
+    } else {
+        orders.copy
+    };
+    for (blob, _) in copies {
         seen.copies.push(blob);
         seen.blobs.insert(blob);
         seen.added.push(blob);
@@ -267,7 +276,7 @@ fn obey(
             let output = BlobId::of(format!("{}{}", lease.input, lease.builder.id).as_bytes());
             {
                 let mut seen = shared.lock().unwrap();
-                if !seen.running.contains(&lease) {
+                if seen.dead || !seen.running.contains(&lease) {
                     return;
                 }
                 seen.blobs.insert(output);
@@ -343,6 +352,11 @@ async fn follow(
         for event in events {
             assert!(event.seq > after, "events must count up");
             after = event.seq;
+            // Jobs come in chains of three.
+            if matches!(event.kind, EventKind::Started { .. }) && event.job.0 % 3 != 0 {
+                let need = event.job.0 - 1;
+                assert!(outcomes.contains_key(&need), "job {need} not told first");
+            }
             if let EventKind::Finished(outcome) = event.kind {
                 outcomes.insert(event.job.0, outcome);
                 on_outcome(outcomes.len());
@@ -607,5 +621,36 @@ async fn blobs_on_one_machine_are_ordered_copied() {
     assert_eq!(status.cell.as_deref(), Some("test"));
     assert_eq!(status.agents.len(), 4);
     assert!(status.coordinators.iter().all(|c| c.alive));
+    group.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_outputs_are_made_again_by_another_machine() {
+    let group = Group::start(1_024).await;
+    let build = submission("lost", "work", 3);
+    let first = agent(&group, "first", 1, 700, &build.inputs);
+    first.seen.lock().unwrap().no_copies = true;
+    let client = Arc::new(group.client());
+    submit(&client, &build).await;
+    let follower = {
+        let (client, id) = (client.clone(), build.build);
+        tokio::spawn(async move { follow(&client, id, |_| {}).await })
+    };
+    // Kill the only machine while it runs the last job, which takes the
+    // outputs of the first two with it.
+    let until = Instant::now() + PATIENCE;
+    let last = (build.build, JobId(2));
+    while !first.seen.lock().unwrap().runs.contains_key(&last) {
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(first);
+    let second = agent(&group, "second", 1, 50, &build.inputs);
+    // A copy here is only pretended, even from a dead machine.
+    second.seen.lock().unwrap().no_copies = true;
+    let outcomes = follower.await.unwrap();
+    assert_eq!(outcomes.len(), 3);
+    assert!(outcomes.values().all(Outcome::is_success), "{outcomes:?}");
+    assert_eq!(second.seen.lock().unwrap().runs.len(), 3);
     group.end().await;
 }

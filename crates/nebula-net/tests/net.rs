@@ -88,6 +88,37 @@ async fn a_call_finds_the_leader_past_dead_and_following_coordinators() {
     assert_eq!(response, Response::Ok);
 }
 
+/// A coordinator that is cut off the network: it has the connection and the
+/// request, and no answer ever comes.
+struct Silent;
+
+impl Handler for Silent {
+    async fn handle(&self, _: Role, _: Request) -> Response {
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_call_leaves_a_coordinator_that_never_answers() {
+    let keys = keys();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = listener.local_addr().unwrap().to_string();
+    tokio::spawn(serve(listener, keys.clone(), Arc::new(Silent)));
+    let leader = start(keys.clone(), Response::Ok).await;
+    let cluster = Cluster::new(vec![silent, leader], Role::Client, keys.submit.unwrap());
+    let started = std::time::Instant::now();
+    let response = cluster
+        .call(&Request::Cluster, Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(response, Response::Ok);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[test]
 fn an_altered_plugin_does_not_verify() {
     let private = sign::Private::new(&Key::generate());

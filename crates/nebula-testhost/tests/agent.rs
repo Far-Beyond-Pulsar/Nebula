@@ -630,6 +630,36 @@ async fn a_crashed_host_fails_only_its_job() {
 }
 
 #[tokio::test]
+async fn a_job_whose_input_cannot_be_reached_is_given_up_not_failed() {
+    let mut test = Test::new().await;
+    test.start(test.config()).await;
+    test.with_plugins().await;
+
+    // Nobody the agent is told of has this input, as when its holder died.
+    let (lost, mut lease) = test.lease("test.echo", b"held elsewhere", &[]);
+    lease.input = BlobId::of(b"on a machine that is gone");
+    lease.sources = vec![(lease.input, vec!["127.0.0.1:1".into()])];
+    test.script.lock().unwrap().start.push(lease);
+    let script = test.script.clone();
+    until("the agent to take the job and let it go", || {
+        let script = script.lock().unwrap();
+        let beat = script.last.as_ref()?;
+        (script.start.is_empty()
+            && beat.running.is_empty()
+            && script.events.iter().any(|e| e.job == lost))
+        .then_some(())
+    })
+    .await;
+
+    // The agent goes on working, and said nothing about the other.
+    let job = test.give("test.echo", b"next", &[]);
+    assert_eq!(test.result(job).await.outcome, Outcome::Succeeded);
+    let results = test.script.lock().unwrap().results.clone();
+    assert!(results.iter().all(|r| r.running.job != lost), "{results:?}");
+    test.stop().await;
+}
+
+#[tokio::test]
 async fn a_result_waits_for_a_leader_to_come_back() {
     let mut test = Test::new().await;
     test.start(test.config()).await;
