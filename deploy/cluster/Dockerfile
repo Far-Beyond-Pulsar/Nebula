@@ -19,7 +19,7 @@ RUN --mount=type=secret,id=ca,required=false \
  && mkdir /out \
  && cd target/release \
  && cp nebula-coordinator nebula-agent nebula-testhost nebula-cli nebula-rustc nebula-cache-watch \
-        nebula-cluster-test /out/
+        nebula-cache-proxy nebula-cluster-test /out/
 
 FROM docker:29-cli AS docker
 
