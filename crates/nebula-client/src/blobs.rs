@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nebula_net::{Cluster, Conn};
+use nebula_net::{Cluster, Conn, Peers};
 use nebula_proto::wire::{Location, Request, Response, BLOB_CHUNK};
 use nebula_proto::BlobId;
 use tokio::task::JoinSet;
@@ -24,7 +24,7 @@ fn failed(blob: BlobId, reason: impl Into<String>) -> Error {
 }
 
 /// Send the whole of `bytes` to the agent behind `conn`, a chunk at a time.
-async fn put(mut conn: Conn, blob: BlobId, bytes: &[u8]) -> Result<(), Error> {
+async fn put(conn: &mut Conn, blob: BlobId, bytes: &[u8]) -> Result<(), Error> {
     let total = bytes.len() as u64;
     let mut offset = 0;
     loop {
@@ -35,7 +35,7 @@ async fn put(mut conn: Conn, blob: BlobId, bytes: &[u8]) -> Result<(), Error> {
             total,
             data: bytes[offset..end].to_vec(),
         };
-        match Cluster::exchange(&mut conn, &request).await? {
+        match Cluster::exchange(conn, &request).await? {
             Response::Ok => {}
             Response::Denied => return Err(Error::Denied),
             Response::Error(message) => return Err(failed(blob, message)),
@@ -50,14 +50,14 @@ async fn put(mut conn: Conn, blob: BlobId, bytes: &[u8]) -> Result<(), Error> {
 }
 
 /// Fetch a blob from the agent behind `conn` and check that it is that blob.
-async fn get(mut conn: Conn, blob: BlobId) -> Result<Vec<u8>, Error> {
+async fn get(conn: &mut Conn, blob: BlobId) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
     loop {
         let request = Request::GetBlob {
             blob,
             offset: bytes.len() as u64,
         };
-        let (total, data) = match Cluster::exchange(&mut conn, &request).await? {
+        let (total, data) = match Cluster::exchange(conn, &request).await? {
             Response::Blob { total, data } => (total, data),
             Response::Denied => return Err(Error::Denied),
             Response::Error(message) => return Err(failed(blob, message)),
@@ -78,6 +78,35 @@ async fn get(mut conn: Conn, blob: BlobId) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+/// [`put`] over a kept connection, on a new one if the kept one had died.
+async fn put_to(peers: &Peers, addr: &str, blob: BlobId, bytes: &[u8]) -> Result<(), Error> {
+    loop {
+        let (mut conn, reused) = peers.take(addr).await?;
+        match put(&mut conn, blob, bytes).await {
+            Ok(()) => {
+                peers.give(addr, conn);
+                return Ok(());
+            }
+            Err(_) if reused => peers.forget(addr),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+async fn get_from(peers: &Peers, addr: &str, blob: BlobId) -> Result<Vec<u8>, Error> {
+    loop {
+        let (mut conn, reused) = peers.take(addr).await?;
+        match get(&mut conn, blob).await {
+            Ok(bytes) => {
+                peers.give(addr, conn);
+                return Ok(bytes);
+            }
+            Err(_) if reused => peers.forget(addr),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Client {
     /// Where each of `blobs` is, and where it belongs.
     pub async fn locate(&self, blobs: Vec<BlobId>) -> Result<Vec<Location>, Error> {
@@ -95,10 +124,6 @@ impl Client {
             .ok_or(Error::Unexpected("Locate"))
     }
 
-    async fn agent(&self, addr: &str) -> Result<Conn, Error> {
-        Ok(Conn::connect(addr, self.blob_role, &self.blob_key).await?)
-    }
-
     /// Give `bytes` to the cluster, unless an agent already holds them. Fails
     /// with [`Error::NoAgents`] while there is no agent to keep them.
     pub async fn upload(&self, bytes: impl Into<Vec<u8>>) -> Result<BlobId, Error> {
@@ -114,11 +139,8 @@ impl Client {
         let mut uploads = JoinSet::new();
         for addr in location.belongs {
             let bytes = bytes.clone();
-            let (role, key) = (self.blob_role, self.blob_key.clone());
-            uploads.spawn(async move {
-                let conn = Conn::connect(&addr, role, &key).await?;
-                put(conn, blob, &bytes).await
-            });
+            let peers = self.peers.clone();
+            uploads.spawn(async move { put_to(&peers, &addr, blob, &bytes).await });
         }
         // One copy is enough: the leader has agents copy it to the others.
         let mut stored = false;
@@ -166,11 +188,7 @@ impl Client {
                 }
             }
             for addr in candidates {
-                let fetched = match self.agent(&addr).await {
-                    Ok(conn) => get(conn, blob).await,
-                    Err(error) => Err(error),
-                };
-                match fetched {
+                match get_from(&self.peers, &addr, blob).await {
                     Ok(bytes) => return Ok(bytes),
                     Err(error) => {
                         tracing::debug!(%blob, %addr, %error, "trying another holder");

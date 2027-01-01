@@ -165,7 +165,10 @@ async fn run(shared: Arc<Shared>, lease: Lease) {
     // The output stays pinned until a leader has the result.
     let (outcome, output, _pin) = match execute(&report, &lease).await {
         Ok((blob, pin)) => (Outcome::Succeeded, Some(blob), Some(pin)),
-        Err(Ended::Failed(error)) => (Outcome::Failed(error), None, None),
+        Err(Ended::Failed(error)) => {
+            tracing::warn!(build = %key.0, job = key.1 .0, builder = %lease.builder.id, "the job failed: {error}");
+            (Outcome::Failed(error), None, None)
+        }
         Err(Ended::GivenUp(why)) => {
             tracing::warn!(build = %key.0, job = key.1 .0, "giving the job up: {why}");
             lock(&shared.jobs).remove(&key);

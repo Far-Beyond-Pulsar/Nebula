@@ -8,11 +8,13 @@
 
 mod conn;
 mod keys;
+mod peers;
 mod pool;
 mod server;
 pub mod sign;
 
 pub use conn::{Conn, Error};
 pub use keys::{Key, Keys};
+pub use peers::Peers;
 pub use pool::Cluster;
 pub use server::{serve, Handler};
