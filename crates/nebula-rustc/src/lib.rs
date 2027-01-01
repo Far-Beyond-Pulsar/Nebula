@@ -12,11 +12,13 @@
 //! trait by giving [`builder_ref`] and calling [`run_compile`].
 
 pub mod args;
+pub mod cluster;
 pub mod config;
 pub mod decide;
 pub mod gather;
 mod log;
 pub mod manifest;
+pub mod proxy;
 mod remote;
 mod run;
 mod temp;

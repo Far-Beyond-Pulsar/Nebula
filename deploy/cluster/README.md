@@ -62,7 +62,7 @@ known. Containers have no graphics card, so each agent offers a pretend one
 | `cancel-and-fail` | A failing job, the jobs that need it, and a build cancelled after a change of leader all end. |
 | `random-killer` | Forty builds run at once while machines are killed or cut off at random. |
 | `rustc` | A Rust project of nine libraries and a program is compiled with `cargo` and `nebula-rustc` while agents are killed. The program prints the right number, and all nine libraries were compiled on the cluster. |
-| `cache` | Only with `--cache`. sccache stores in the Garnet cluster of `deploy/cache`; a primary is killed, a replica takes its place, and no entry is lost. |
+| `cache` | Only with `--cache`. One sccache server stores in the Garnet cluster of `deploy/cache` through `nebula-cache-proxy`. A primary is killed during a build and then all six nodes. Builds go on, compile without the cache while it is dead, and are answered from it again after it is back, with no server stopped or restarted. |
 | `cells` | Only with `--cells`, which adds `compose.cells.yaml`: a root of three coordinators, a cell of three and a cell of one, with two agents each. Builds are placed on both cells. One too big for its cell borrows lanes from the other while its leader is killed. Then a whole cell is killed: its build is reported as unavailable, the other cell's is not disturbed, the same build sent again runs on the other cell, and the dead cell joins again. |
 
 The random killer follows a seed, so `NEBULA_TEST_SEED=7` chooses the same

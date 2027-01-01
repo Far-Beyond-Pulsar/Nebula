@@ -3,8 +3,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use crate::args::Invocation;
 use crate::config::Config;
@@ -40,9 +43,75 @@ fn local_command(cache: Option<&Path>, call: &Call) -> Command {
     command
 }
 
+/// Whether something listens at `addr`.
+fn listening(addr: &str) -> bool {
+    addr.to_socket_addrs().is_ok_and(|mut found| {
+        found.any(|socket| TcpStream::connect_timeout(&socket, Duration::from_millis(200)).is_ok())
+    })
+}
+
+/// Make sure the cache proxy is there, starting one if it is not.
+fn proxy_up(addr: &str) -> bool {
+    listening(addr) || start_proxy(addr)
+}
+
+/// On Windows a program started from here would keep the pipes cargo reads
+/// open, and cargo would wait for it for ever, so the proxy has to be run by
+/// itself there.
+#[cfg(not(unix))]
+fn start_proxy(_addr: &str) -> bool {
+    false
+}
+
+/// Start the proxy that is beside this program. Many compiles may do this at
+/// once: one proxy gets the port and the others leave.
+#[cfg(unix)]
+fn start_proxy(addr: &str) -> bool {
+    use std::process::Stdio;
+
+    let name = format!("nebula-cache-proxy{}", std::env::consts::EXE_SUFFIX);
+    let Some(program) = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name(name))
+    else {
+        return false;
+    };
+    let mut command = Command::new(program);
+    // It outlives this compile, so it must hold nothing of cargo's: not the
+    // pipes cargo reads, and not the folder.
+    command
+        .env("NEBULA_CACHE_PROXY", addr)
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // A Ctrl-C meant for the build does not stop it.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(10));
+        if listening(addr) {
+            return true;
+        }
+        // It left because it was told too little, not for another's sake.
+        if child
+            .try_wait()
+            .is_ok_and(|s| s.is_some_and(|s| !s.success()))
+        {
+            break;
+        }
+    }
+    false
+}
+
 /// Compile here, as if there were no wrapper. Returns only if the compiler
 /// could not be started or, where a process cannot be replaced, when it ends.
 fn run_here(config: &Config, call: &Call) -> i32 {
+    if let (Some(cache), Some(addr)) = (config.cache.as_deref(), config.proxy.as_deref()) {
+        return run_cached(config, call, cache, addr);
+    }
     let mut command = local_command(config.cache.as_deref(), call);
     #[cfg(unix)]
     let failed = {
@@ -57,6 +126,42 @@ fn run_here(config: &Config, call: &Call) -> i32 {
     let program = command.get_program().to_string_lossy();
     eprintln!("nebula-rustc: cannot run {program}: {failed}");
     1
+}
+
+/// How often a compile looks whether its proxy is still there.
+const PROXY_LOOK: Duration = Duration::from_millis(500);
+
+/// Compile through the cache behind the proxy. sccache cannot start without
+/// the server it was told of, and its compiles stall while it is gone, so this
+/// stays beside the compile and starts the proxy again if it dies. With no
+/// proxy the compile runs without the cache.
+fn run_cached(config: &Config, call: &Call, cache: &Path, addr: &str) -> i32 {
+    let usable = proxy_up(addr);
+    if !usable {
+        log::line(config.log.as_deref(), "no cache proxy: compiling uncached");
+    }
+    let mut command = local_command(usable.then_some(cache), call);
+    let (done, finished) = mpsc::channel::<()>();
+    let status = std::thread::scope(|scope| {
+        if usable {
+            scope.spawn(move || {
+                while finished.recv_timeout(PROXY_LOOK) == Err(RecvTimeoutError::Timeout) {
+                    proxy_up(addr);
+                }
+            });
+        }
+        let status = command.status();
+        drop(done);
+        status
+    });
+    match status {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            let program = command.get_program().to_string_lossy();
+            eprintln!("nebula-rustc: cannot run {program}: {error}");
+            1
+        }
+    }
 }
 
 /// Write the outputs where the compiler would have, and nowhere else.

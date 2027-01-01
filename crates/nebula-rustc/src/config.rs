@@ -26,6 +26,10 @@ pub struct Config {
     /// `NEBULA_RUSTC_CACHE`: a program that compiles here are run through,
     /// as `sccache rustc ...`.
     pub cache: Option<PathBuf>,
+    /// `NEBULA_CACHE_PROXY`: where the cache proxy of this machine listens.
+    /// Set when `NEBULA_CACHE_NODES` names the cluster of the shared cache, and
+    /// then a proxy is started if none listens.
+    pub proxy: Option<String>,
     /// `NEBULA_RUSTC_LOG`: the file that says why each compile ran where it
     /// did.
     pub log: Option<PathBuf>,
@@ -58,6 +62,9 @@ impl Config {
             cache: var("NEBULA_RUSTC_CACHE")
                 .filter(|c| !c.is_empty())
                 .map(PathBuf::from),
+            proxy: var("NEBULA_CACHE_NODES")
+                .filter(|n| !n.is_empty())
+                .map(|_| var("NEBULA_CACHE_PROXY").unwrap_or_else(|| "127.0.0.1:6390".into())),
             log: var("NEBULA_RUSTC_LOG").map(PathBuf::from),
         }
     }
@@ -78,5 +85,8 @@ mod tests {
         assert_eq!(c.min_source_bytes, 1024);
         assert_eq!(c.queue, Duration::from_secs(10));
         assert!(c.submit_key.is_none() && c.log.is_none() && c.cache.is_none());
+        assert_eq!(c.proxy, None);
+        let c = Config::read(|name| (name == "NEBULA_CACHE_NODES").then(|| "a:1".into()));
+        assert_eq!(c.proxy.as_deref(), Some("127.0.0.1:6390"));
     }
 }

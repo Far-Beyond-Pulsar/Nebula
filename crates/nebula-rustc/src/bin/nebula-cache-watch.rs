@@ -12,118 +12,9 @@
 //! `NEBULA_CACHE_PING_MS` and `NEBULA_CACHE_MISSES`.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// The number of slots of a cluster.
-const SLOTS: u32 = 16384;
-/// The longest reply read.
-const MAX_REPLY: usize = 1 << 20;
-
-/// One command on one new connection, so that a dead node is never trusted
-/// for a connection it made while alive.
-fn ask(
-    addr: &str,
-    password: Option<&str>,
-    words: &[&str],
-    patience: Duration,
-) -> io::Result<String> {
-    let socket = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::other("no such address"))?;
-    let stream = TcpStream::connect_timeout(&socket, patience)?;
-    stream.set_read_timeout(Some(patience))?;
-    stream.set_write_timeout(Some(patience))?;
-    let mut reader = BufReader::new(&stream);
-    if let Some(password) = password {
-        (&stream).write_all(&command(&["AUTH", password]))?;
-        reply(&mut reader)?;
-    }
-    (&stream).write_all(&command(words))?;
-    reply(&mut reader)
-}
-
-/// `words` as the Redis protocol writes a command.
-fn command(words: &[&str]) -> Vec<u8> {
-    let mut out = format!("*{}\r\n", words.len());
-    for word in words {
-        out.push_str(&format!("${}\r\n{word}\r\n", word.len()));
-    }
-    out.into_bytes()
-}
-
-/// Read a simple, error or bulk string. An error reply is an error.
-fn reply(from: &mut impl BufRead) -> io::Result<String> {
-    let mut line = String::new();
-    from.read_line(&mut line)?;
-    let line = line.trim_end();
-    let bad = || io::Error::other(format!("unexpected reply \"{line}\""));
-    match line.split_at_checked(1).ok_or_else(bad)? {
-        ("+", text) => Ok(text.to_owned()),
-        ("-", error) => Err(io::Error::other(error.to_owned())),
-        ("$", length) => {
-            let length: usize = length.parse().map_err(|_| bad())?;
-            if length > MAX_REPLY {
-                return Err(bad());
-            }
-            let mut body = vec![0; length + 2];
-            from.read_exact(&mut body)?;
-            body.truncate(length);
-            String::from_utf8(body).map_err(io::Error::other)
-        }
-        _ => Err(bad()),
-    }
-}
-
-/// A node as `CLUSTER NODES` tells it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Node {
-    id: String,
-    addr: String,
-    /// The node it replicates; `None` for a primary.
-    primary: Option<String>,
-    epoch: u64,
-    slots: u32,
-}
-
-fn parse_nodes(text: &str) -> Vec<Node> {
-    text.lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let id = words.next()?.to_owned();
-            let addr = words.next()?.split(['@', ',']).next()?.to_owned();
-            let flags = words.next()?;
-            let primary = words.next()?;
-            let epoch = words.nth(2)?.parse().ok()?;
-            let _link = words.next()?;
-            let slots = words
-                .filter(|range| !range.starts_with('['))
-                .filter_map(|range| {
-                    let (from, to) = range.split_once('-').unwrap_or((range, range));
-                    Some(to.parse::<u32>().ok()? + 1 - from.parse::<u32>().ok()?)
-                })
-                .sum();
-            let replica = flags.split(',').any(|f| f == "slave" || f == "replica");
-            Some(Node {
-                id,
-                addr,
-                primary: replica.then(|| primary.to_owned()),
-                epoch,
-                slots,
-            })
-        })
-        .collect()
-}
-
-/// How new a node's view of the cluster is.
-fn newness(view: &[Node]) -> (u64, u32) {
-    (
-        view.iter().map(|n| n.epoch).max().unwrap_or(0),
-        view.iter().map(|n| n.slots).sum(),
-    )
-}
+use nebula_rustc::cluster::{ask, newness, parse_nodes, Node, SLOTS};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -146,7 +37,7 @@ impl Watch {
     /// Decide what to do about `view`, in which the nodes of `up` answer.
     fn look(&mut self, view: &[Node], up: &BTreeSet<&str>, misses: u32) -> Vec<Action> {
         let mut actions = Vec::new();
-        let serving = || view.iter().filter(|n| n.primary.is_none() && n.slots > 0);
+        let serving = || view.iter().filter(|n| n.primary.is_none() && n.slots() > 0);
         for primary in serving() {
             if up.contains(primary.addr.as_str()) {
                 self.missed.remove(&primary.id);
@@ -172,7 +63,7 @@ impl Watch {
 
         // Only a whole cluster is repaired: one being formed has primaries
         // without slots on purpose.
-        let whole = serving().map(|n| n.slots).sum::<u32>() == SLOTS;
+        let whole = serving().map(Node::slots).sum::<u32>() == u32::from(SLOTS);
         let mut lacking: Vec<&Node> = serving()
             .filter(|p| up.contains(p.addr.as_str()))
             .filter(|p| {
@@ -182,7 +73,7 @@ impl Watch {
             })
             .collect();
         for node in view {
-            let spare = node.primary.is_none() && node.slots == 0;
+            let spare = node.primary.is_none() && node.slots() == 0;
             if !(whole && spare && up.contains(node.addr.as_str())) {
                 self.idle.remove(&node.id);
                 continue;
@@ -283,16 +174,6 @@ dd 127.0.0.1:7003@17003,host slave aa 0 0 7 connected
     }
 
     #[test]
-    fn nodes_are_read() {
-        let view = parse_nodes(NODES);
-        assert_eq!(view.len(), 4);
-        assert_eq!(view[0].addr, "127.0.0.1:7000");
-        assert_eq!(view[0].slots, 5461);
-        assert_eq!(view[3].primary.as_deref(), Some("aa"));
-        assert_eq!(newness(&view), (7, SLOTS));
-    }
-
-    #[test]
     fn a_replica_is_promoted_after_enough_misses() {
         let view = parse_nodes(NODES);
         let mut watch = Watch::default();
@@ -322,13 +203,5 @@ dd 127.0.0.1:7003@17003,host slave aa 0 0 7 connected
             matches!(&actions[..], [Action::Attach { addr, of }] if addr.ends_with("7004") && of != "aa"),
             "{actions:?}"
         );
-    }
-
-    #[test]
-    fn replies_are_read() {
-        assert_eq!(reply(&mut &b"+PONG\r\n"[..]).unwrap(), "PONG");
-        assert_eq!(reply(&mut &b"$3\r\nabc\r\n"[..]).unwrap(), "abc");
-        assert!(reply(&mut &b"-ERR no\r\n"[..]).is_err());
-        assert_eq!(command(&["PING"]), b"*1\r\n$4\r\nPING\r\n");
     }
 }
