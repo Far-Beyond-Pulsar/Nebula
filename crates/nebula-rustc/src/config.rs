@@ -33,6 +33,12 @@ pub struct Config {
     /// `NEBULA_RUSTC_LOG`: the file that says why each compile ran where it
     /// did.
     pub log: Option<PathBuf>,
+    /// `NEBULA_RUSTC_REPORT`: a file that gets one JSON line for each compile,
+    /// for the editor: where it ran and why.
+    pub report: Option<PathBuf>,
+    /// `NEBULA_RUSTC_LINK=0` compiles programs, build scripts and proc macros
+    /// here.
+    pub link: bool,
 }
 
 impl Config {
@@ -55,10 +61,10 @@ impl Config {
                 .map(str::to_owned)
                 .collect(),
             submit_key: var("NEBULA_SUBMIT_KEY").and_then(|k| k.parse().ok()),
-            min_source_bytes: number("NEBULA_RUSTC_MIN_SOURCE_KB", 64) * 1024,
-            max_input_bytes: number("NEBULA_RUSTC_MAX_INPUT_MB", 512) << 20,
-            queue: Duration::from_millis(number("NEBULA_RUSTC_QUEUE_MS", 10_000)),
-            run: Duration::from_millis(number("NEBULA_RUSTC_TIMEOUT_MS", 600_000)),
+            min_source_bytes: number("NEBULA_RUSTC_MIN_SOURCE_KB", 0) * 1024,
+            max_input_bytes: number("NEBULA_RUSTC_MAX_INPUT_MB", 4096) << 20,
+            queue: Duration::from_millis(number("NEBULA_RUSTC_QUEUE_MS", 600_000)),
+            run: Duration::from_millis(number("NEBULA_RUSTC_TIMEOUT_MS", 3_600_000)),
             cache: var("NEBULA_RUSTC_CACHE")
                 .filter(|c| !c.is_empty())
                 .map(PathBuf::from),
@@ -66,6 +72,8 @@ impl Config {
                 .filter(|n| !n.is_empty())
                 .map(|_| var("NEBULA_CACHE_PROXY").unwrap_or_else(|| "127.0.0.1:6390".into())),
             log: var("NEBULA_RUSTC_LOG").map(PathBuf::from),
+            report: var("NEBULA_RUSTC_REPORT").map(PathBuf::from),
+            link: var("NEBULA_RUSTC_LINK").is_none_or(|v| v.trim() != "0"),
         }
     }
 }
@@ -83,7 +91,7 @@ mod tests {
         });
         assert_eq!(c.coordinators, ["a:1", "b:2"]);
         assert_eq!(c.min_source_bytes, 1024);
-        assert_eq!(c.queue, Duration::from_secs(10));
+        assert_eq!(c.queue, Duration::from_secs(600));
         assert!(c.submit_key.is_none() && c.log.is_none() && c.cache.is_none());
         assert_eq!(c.proxy, None);
         let c = Config::read(|name| (name == "NEBULA_CACHE_NODES").then(|| "a:1".into()));

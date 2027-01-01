@@ -442,7 +442,8 @@ impl Node {
                 let taken = term >= current && !leader && follows;
                 if taken {
                     let now = self.now();
-                    lock(&self.core).events.mirror(builds, now);
+                    let state = self.state();
+                    lock(&self.core).events.mirror(builds, &state, now);
                 }
                 PeerReply::Events {
                     boot: self.boot,
@@ -550,6 +551,13 @@ impl Node {
             }));
         }
         needs.truncate(1_000);
+        // Agents may not have found a new leader yet: do not say no meanwhile.
+        while let Ok((answer, true)) = self.check(&needs) {
+            if !matches!(answer.verdict, Verdict::WillNot(_)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         self.check_anywhere(needs).await
     }
 
@@ -860,6 +868,11 @@ impl Node {
             } => self.check_build(builders, requirements).await,
             Request::Locate(blobs) => Ok(Response::Located(self.locate(blobs).await?)),
             Request::Cluster => self.cluster(),
+            Request::History { after } => {
+                drop(self.session()?);
+                let (runs, next) = lock(&self.core).events.history.after(after);
+                Ok(Response::History { runs, next })
+            }
             Request::ChangePlugins(change) => {
                 let large = matches!(&change, PluginChange::Put(entry)
                     if encoded_size(entry) > MAX_SUBMISSION_BYTES);

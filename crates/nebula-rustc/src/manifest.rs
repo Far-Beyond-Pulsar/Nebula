@@ -11,7 +11,7 @@ use crate::args::Arg;
 /// The builder's id.
 pub const BUILDER_ID: &str = "rust.compile";
 /// Changes whenever [`Manifest`], [`Answer`] or the way a compile is run does.
-pub const BUILDER_VERSION: u32 = 1;
+pub const BUILDER_VERSION: u32 = 2;
 
 pub fn builder_ref() -> BuilderRef {
     BuilderRef {
@@ -48,6 +48,9 @@ pub struct Manifest {
     /// returned.
     pub out_dir: String,
     pub emit_paths: Vec<String>,
+    /// For a compile that links, the linker and system libraries it must be
+    /// run with.
+    pub linker: Option<String>,
 }
 
 /// One file the compiler wrote, with its path on the machine that asked.

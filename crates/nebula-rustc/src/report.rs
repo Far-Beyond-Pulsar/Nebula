@@ -1,0 +1,59 @@
+//! One JSON line for each compile, so that the editor can show every crate of a
+//! build with where it ran and why: `crate`, `package`, `version`, `place`
+//! ("cluster" or "pc"), `machine`, `code`, `why`, `start_ms`, `end_ms`.
+
+use std::io::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::Config;
+
+/// The report is started again when it passes this size.
+const MAX_REPORT: u64 = 16 << 20;
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+pub fn cluster(config: &Config, name: &str, start_ms: u64, machine: Option<&str>) {
+    write(config, name, start_ms, "cluster", machine, "", "");
+}
+
+pub fn local(config: &Config, name: &str, start_ms: u64, code: &str, why: &str) {
+    write(config, name, start_ms, "pc", None, code, why);
+}
+
+fn write(
+    config: &Config,
+    name: &str,
+    start_ms: u64,
+    place: &str,
+    machine: Option<&str>,
+    code: &str,
+    why: &str,
+) {
+    let Some(path) = &config.report else { return };
+    let line = serde_json::json!({
+        "crate": name,
+        "package": std::env::var("CARGO_PKG_NAME").ok(),
+        "version": std::env::var("CARGO_PKG_VERSION").ok(),
+        "place": place,
+        "machine": machine,
+        "code": code,
+        "why": why,
+        "start_ms": start_ms,
+        "end_ms": now_ms(),
+    });
+    let full = std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_REPORT);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!full)
+        .truncate(full)
+        .open(path);
+    if let Ok(mut file) = file {
+        // One write, so that compiles running at once do not mix their lines.
+        let _ = file.write_all(format!("{line}\n").as_bytes());
+    }
+}

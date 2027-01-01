@@ -14,8 +14,10 @@ use crate::config::Config;
 use crate::gather::Gathered;
 use crate::manifest::{builder_ref, decode, encode, Answer, BUILDER_VERSION};
 
-/// How long to wait for a coordinator before compiling here instead.
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long to wait for a coordinator before compiling here instead. Long
+/// enough for the group to choose a new leader, which takes a busy machine some
+/// seconds. A cluster that is down altogether is told apart by [`reachable`].
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 /// How many files are uploaded at once.
 const UPLOADS: usize = 16;
 
@@ -73,7 +75,8 @@ async fn upload_missing(
 
 /// Wait for the job of `build` to end, giving up if no agent takes it in time
 /// or it then takes too long.
-async fn wait(client: &Client, config: &Config, build: BuildId) -> Result<(), Error> {
+async fn wait(client: &Client, config: &Config, build: BuildId) -> Result<Option<usize>, Error> {
+    let mut machine = None;
     let mut events = client.follow(build);
     let mut deadline = Instant::now() + config.queue;
     let mut started = false;
@@ -84,15 +87,21 @@ async fn wait(client: &Client, config: &Config, build: BuildId) -> Result<(), Er
             "no agent took the job"
         }
     })?? {
-        if matches!(event.kind, EventKind::Started { .. }) && !started {
-            started = true;
-            deadline = Instant::now() + config.run;
+        if let EventKind::Started { machine: on, .. } = event.kind {
+            machine = Some(on.0 as usize);
+            if !started {
+                started = true;
+                deadline = Instant::now() + config.run;
+            }
         }
     }
-    Ok(())
+    Ok(machine)
 }
 
-async fn send(config: &Config, title: &str, gathered: Gathered) -> Result<Answer, Error> {
+/// An answer and the machine that gave it.
+type Compiled = (Answer, Option<String>);
+
+async fn send(config: &Config, title: &str, gathered: &Gathered) -> Result<Compiled, Error> {
     let key = config.submit_key.clone().ok_or("no NEBULA_SUBMIT_KEY")?;
     let keys = Keys {
         submit: Some(key),
@@ -106,7 +115,7 @@ async fn send(config: &Config, title: &str, gathered: Gathered) -> Result<Answer
         .await
         .map_err(|_| "no coordinator answered")??,
     );
-    let manifest = gathered.manifest;
+    let manifest = &gathered.manifest;
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let requirements = Requirements {
         os: Some(os.into()),
@@ -121,8 +130,9 @@ async fn send(config: &Config, title: &str, gathered: Gathered) -> Result<Answer
     if let Verdict::WillNot(reasons) = check.verdict {
         return Err(format!("the cluster will not run it: {}", reasons.join("; ")).into());
     }
-    upload_missing(&client, gathered.blobs.into_iter()).await?;
-    let input = client.upload(encode(&manifest)?).await?;
+    let blobs = gathered.blobs.iter().map(|(b, p)| (*b, p.clone()));
+    upload_missing(&client, blobs).await?;
+    let input = client.upload(encode(manifest)?).await?;
 
     let mut graph = Graph::new();
     let mut job = JobSpec::new(title, builder_ref().id, LaneKind::Cpu);
@@ -138,10 +148,13 @@ async fn send(config: &Config, title: &str, gathered: Gathered) -> Result<Answer
             requirements: vec![requirements],
         })
         .await?;
-    if let Err(error) = wait(&client, config, build).await {
-        let _ = client.cancel(build).await;
-        return Err(error);
-    }
+    let ran_on = match wait(&client, config, build).await {
+        Ok(ran_on) => ran_on,
+        Err(error) => {
+            let _ = client.cancel(build).await;
+            return Err(error);
+        }
+    };
     let status = client.status(build).await?;
     let output = match status.jobs.get(job.0 as usize) {
         Some(JobState::Done {
@@ -150,11 +163,12 @@ async fn send(config: &Config, title: &str, gathered: Gathered) -> Result<Answer
         }) if outcome.is_success() => *output,
         other => return Err(format!("the job did not succeed: {other:?}").into()),
     };
-    Ok(decode(&client.download(output).await?)?)
+    let machine = ran_on.and_then(|m| status.machines.get(m).cloned());
+    Ok((decode(&client.download(output).await?)?, machine))
 }
 
 /// Run `gathered` on the cluster.
-pub fn compile(config: &Config, title: &str, gathered: Gathered) -> Result<Answer, Error> {
+pub fn compile(config: &Config, title: &str, gathered: &Gathered) -> Result<Compiled, Error> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?

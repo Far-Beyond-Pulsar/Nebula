@@ -233,6 +233,7 @@ async fn run_agent(
                     events: std::mem::take(&mut seen.said),
                     held_sets: seen.held_sets.clone(),
                     refused: Vec::new(),
+                    load: Default::default(),
                 }))
             } else {
                 Request::Register(Box::new(info(&seen)))

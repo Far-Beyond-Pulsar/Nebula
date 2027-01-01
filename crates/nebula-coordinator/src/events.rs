@@ -2,9 +2,10 @@
 //! the leader sends in batches. They are kept in memory only, so a new leader
 //! tells again the outcomes that did not reach it.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use nebula_proto::{BuildId, Event, EventKind, JobId, MachineId};
+use nebula_proto::wire::LaneRun;
+use nebula_proto::{BuildId, Event, EventKind, JobId, MachineId, Step};
 use serde::{Deserialize, Serialize};
 
 use crate::sched::{Scheduler, Tick};
@@ -18,6 +19,109 @@ const MAX_BUILD_EVENTS: usize = 20_000;
 const MAX_LOG_BYTES: usize = 128 << 20;
 /// About the most bytes one batch to a follower carries.
 const BATCH_BYTES: usize = 1 << 20;
+
+/// The most lane runs kept, over all builds, finished and forgotten ones too.
+const MAX_RUNS: usize = 20_000;
+/// About the most runs one answer carries.
+const RUNS_PER_ANSWER: usize = 2_000;
+
+/// What ran on which lane, kept apart from the builds so that it outlasts them.
+#[derive(Default)]
+pub struct History {
+    /// By the revision at which each run last changed.
+    runs: BTreeMap<u64, LaneRun>,
+    /// The revision of each run that has not ended.
+    open: HashMap<(BuildId, JobId), u64>,
+    last: u64,
+}
+
+impl History {
+    /// Take in one event of `build`. Only starts and ends say anything.
+    fn note(&mut self, build: BuildId, event: &Event, machines: &[String], state: &State) {
+        let key = (build, event.job);
+        let term = event.seq >> 32;
+        match &event.kind {
+            EventKind::Started {
+                machine,
+                lane,
+                index,
+            } => {
+                let (Some(built), Some(machine)) =
+                    (state.builds.get(&build), machines.get(machine.0 as usize))
+                else {
+                    return;
+                };
+                // It starts again: the run before it was lost.
+                self.end(key, term, event.at_ns, false);
+                let run = LaneRun {
+                    machine: machine.clone(),
+                    lane: *lane,
+                    index: *index,
+                    build,
+                    job: event.job,
+                    label: built.label.clone(),
+                    title: built.title_of(event.job.0 as usize),
+                    start_ns: event.at_ns,
+                    run_ns: None,
+                    end_ns: None,
+                    succeeded: None,
+                };
+                let revision = self.put(term, run);
+                self.open.insert(key, revision);
+            }
+            EventKind::Step(Step::Run) => {
+                if let Some(mut run) = self.open.remove(&key).and_then(|r| self.runs.remove(&r)) {
+                    run.run_ns = Some(event.at_ns);
+                    let revision = self.put(term, run);
+                    self.open.insert(key, revision);
+                }
+            }
+            EventKind::Finished(outcome) => {
+                self.end(key, term, event.at_ns, outcome.is_success());
+            }
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, key: (BuildId, JobId), term: u64, at_ns: u64, succeeded: bool) {
+        let Some(mut run) = self.open.remove(&key).and_then(|r| self.runs.remove(&r)) else {
+            return;
+        };
+        run.end_ns = Some(at_ns);
+        run.succeeded = Some(succeeded);
+        self.put(term, run);
+    }
+
+    fn put(&mut self, term: u64, run: LaneRun) -> u64 {
+        self.last = (self.last + 1).max((term << 32) | 1);
+        self.runs.insert(self.last, run);
+        while self.runs.len() > MAX_RUNS {
+            if let Some((revision, run)) = self.runs.pop_first() {
+                let key = (run.build, run.job);
+                if self.open.get(&key) == Some(&revision) {
+                    self.open.remove(&key);
+                }
+            }
+        }
+        self.last
+    }
+
+    /// The runs changed after `after`, oldest change first, and the revision to
+    /// ask after next.
+    pub fn after(&self, after: u64) -> (Vec<LaneRun>, u64) {
+        let mut next = after;
+        let runs = self
+            .runs
+            .range(after.saturating_add(1)..)
+            .take(RUNS_PER_ANSWER)
+            .map(|(&revision, run)| {
+                next = revision;
+                run.clone()
+            })
+            .collect();
+        (runs, next)
+    }
+}
 
 /// Part of one build's events, as a follower takes it: everything it holds
 /// after `after` is replaced.
@@ -170,6 +274,7 @@ impl EventLog {
 #[derive(Default)]
 pub struct Events {
     pub logs: BTreeMap<BuildId, EventLog>,
+    pub history: History,
 }
 
 impl Events {
@@ -195,7 +300,8 @@ impl Events {
         let mut changed = false;
         self.logs.retain(|id, _| state.builds.contains_key(id));
         for (&id, build) in &state.builds {
-            let log = self.log(id, now);
+            let log = self.logs.entry(id).or_default();
+            log.touched = now;
             if log.finished_count == build.done && build.rebuilds.is_empty() {
                 continue;
             }
@@ -207,13 +313,17 @@ impl Events {
                 if log.told(job) != Some(done.outcome.is_success()) {
                     let kind = EventKind::Finished(done.outcome.clone());
                     log.append(term, at_ns, JobId(job as u32), kind);
+                    if let Some(event) = log.events.back() {
+                        self.history.note(id, event, &log.machines, state);
+                    }
                     changed = true;
                 }
             }
         }
         let tick = scheduler.tick(now, state);
         for start in &tick.started {
-            let log = self.log(start.build, now);
+            let log = self.logs.entry(start.build).or_default();
+            log.touched = now;
             let machine = log.machine(&start.machine);
             let kind = EventKind::Started {
                 machine,
@@ -221,6 +331,9 @@ impl Events {
                 index: start.index,
             };
             log.append(term, at_ns, start.job, kind);
+            if let Some(event) = log.events.back() {
+                self.history.note(start.build, event, &log.machines, state);
+            }
             changed = true;
         }
         self.trim();
@@ -289,10 +402,16 @@ impl Events {
     }
 
     /// Take a batch from the leader.
-    pub fn mirror(&mut self, batch: Vec<BuildEvents>, now: u64) {
+    pub fn mirror(&mut self, batch: Vec<BuildEvents>, state: &State, now: u64) {
         for part in batch {
-            let log = self.log(part.build, now);
+            let log = self.logs.entry(part.build).or_default();
+            log.touched = now;
             log.machines = part.machines;
+            // Only what is new: a batch may repeat what is held.
+            let held = log.last_seq();
+            for event in part.events.iter().filter(|e| e.seq > held) {
+                self.history.note(part.build, event, &log.machines, state);
+            }
             log.replace_after(part.after, part.events);
         }
         self.trim();
@@ -323,7 +442,7 @@ mod tests {
             .log(build, 0)
             .append(2, 0, JobId(1), EventKind::Finished(Outcome::Skipped));
         let (batch, cursors) = leader.batch(&Cursors::new());
-        follower.mirror(batch, 0);
+        follower.mirror(batch, &State::default(), 0);
         let log = &follower.logs[&build];
         assert_eq!(log.after(0, 10), leader.logs[&build].after(0, 10));
         assert!(log.has_finished(0) && !log.has_finished(1));
@@ -347,7 +466,7 @@ mod tests {
         let mut copy = Events::default();
         let mut part = leader.batch(&Cursors::new()).0;
         part[0].events.truncate(1);
-        copy.mirror(part, 0);
+        copy.mirror(part, &state, 0);
         let mut new = Scheduler::new(2, 0, config());
         new.register(0, agent(), &state);
         copy.record(&mut new, &state, 1, 0);
@@ -432,6 +551,43 @@ mod tests {
             output: Some(BlobId::of(b"in")),
         };
         state.apply(1, Command::Finish(vec![report]));
+    }
+
+    #[test]
+    fn what_ran_on_a_lane_is_kept_and_a_follower_has_it_too() {
+        let (mut state, build) = two_jobs();
+        let mut scheduler = Scheduler::new(1, 0, config());
+        scheduler.register(0, agent(), &state);
+        let mut leader = Events::default();
+        leader.record(&mut scheduler, &state, 0, 10);
+        let (running, next) = leader.history.after(0);
+        assert_eq!(running.len(), 1);
+        assert_eq!((running[0].title.as_str(), running[0].end_ns), ("a", None));
+        finish_first(&mut state, build);
+        leader.record(&mut scheduler, &state, 1, 20);
+        // The run that ended is told again, and the one that started.
+        let (changed, _) = leader.history.after(next);
+        assert_eq!(changed.len(), 2);
+        assert_eq!(changed[0].end_ns, Some(20));
+        assert_eq!(changed[0].succeeded, Some(true));
+        assert_eq!(changed[1].title, "b");
+
+        let mut follower = Events::default();
+        let batch = leader.batch(&Cursors::new()).0;
+        follower.mirror(batch.clone(), &state, 2);
+        follower.mirror(batch, &state, 3);
+        assert_eq!(follower.history.after(0).0, leader.history.after(0).0);
+
+        // The work beginning changes the run that is still open.
+        let step = Event {
+            seq: 1,
+            at_ns: 25,
+            job: changed[1].job,
+            kind: EventKind::Step(Step::Run),
+        };
+        let (_, next) = leader.history.after(0);
+        leader.history.note(build, &step, &[], &state);
+        assert_eq!(leader.history.after(next).0[0].run_ns, Some(25));
     }
 
     #[test]

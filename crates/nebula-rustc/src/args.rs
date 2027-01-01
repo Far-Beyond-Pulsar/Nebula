@@ -44,6 +44,8 @@ pub struct Invocation {
     pub test: bool,
     /// `-l` was given.
     pub links_native: bool,
+    /// The folders given with `-L` that are not for dependencies.
+    pub search_dirs: Vec<String>,
     /// `-Z`, `--sysroot` or an `@` file was given.
     pub unusual: bool,
 }
@@ -159,8 +161,16 @@ impl Invocation {
             }
             "-L" => {
                 match value.split_once('=') {
-                    Some((kind, path)) => self.path(&format!("{kind}="), path),
-                    None => self.path("", &value),
+                    Some((kind, path)) => {
+                        if kind != "dependency" {
+                            self.search_dirs.push(path.to_owned());
+                        }
+                        self.path(&format!("{kind}="), path);
+                    }
+                    None => {
+                        self.search_dirs.push(value.clone());
+                        self.path("", &value);
+                    }
                 }
                 return Ok(());
             }
@@ -210,6 +220,38 @@ impl Invocation {
             }
         }
         Ok(())
+    }
+
+    /// Whether the compile runs a linker.
+    pub fn links(&self) -> bool {
+        self.test
+            || self.crate_types.is_empty()
+            || self
+                .crate_types
+                .iter()
+                .any(|k| !matches!(k.as_str(), "lib" | "rlib" | "staticlib"))
+    }
+
+    /// Leave out incremental compiling, which needs what the last build left on
+    /// this machine.
+    pub fn without_incremental(&mut self) {
+        let incremental = |text: &str| text.starts_with("incremental=");
+        let mut kept: Vec<Arg> = Vec::with_capacity(self.args.len());
+        for arg in std::mem::take(&mut self.args) {
+            match &arg {
+                Arg::Text(value) if incremental(value) => {
+                    if matches!(kept.last(), Some(Arg::Text(flag)) if flag == "-C" || flag == "--codegen")
+                    {
+                        kept.pop();
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            kept.push(arg);
+        }
+        self.args = kept;
+        self.codegen.retain(|option| !incremental(option));
     }
 
     /// The value of the `-C` option `name`, if it was given.
@@ -280,6 +322,16 @@ mod tests {
                  -L /root/l -L native=/root/n --extern proc_macro --remap-path-prefix /root/a=b"
             )
         );
+    }
+
+    #[test]
+    fn incremental_is_left_out() {
+        let mut i = Invocation::parse(&words(
+            "a.rs -C incremental=/i -Cincremental=/j -C opt-level=3",
+        ))
+        .unwrap();
+        i.without_incremental();
+        assert_eq!(render(&i.args, str::to_owned), words("a.rs -C opt-level=3"));
     }
 
     #[test]

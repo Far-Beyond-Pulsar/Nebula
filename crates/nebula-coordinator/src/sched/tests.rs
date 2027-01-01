@@ -57,6 +57,7 @@ fn beat(name: &str, running: Vec<Running>) -> Heartbeat {
         events: Vec::new(),
         held_sets: Vec::new(),
         refused: Vec::new(),
+        load: Default::default(),
     }
 }
 
