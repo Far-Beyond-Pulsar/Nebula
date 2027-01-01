@@ -3,6 +3,13 @@ resolver = "2"
 members = [
     "crates/nebula",
     "crates/nebula-proto",
+    "crates/nebula-net",
+    "crates/nebula-coordinator",
+    "crates/nebula-agent",
+    "crates/nebula-client",
+    "crates/nebula-cli",
+    "crates/nebula-rustc",
+    "crates/nebula-testhost",
     "crates/nebula-core",
     "crates/nebula-gpu",
     "crates/nebula-serialize",
@@ -33,6 +40,10 @@ type_complexity = "allow"
 # ── Internal workspace crates ─────────────────────────────────────────────────
 [workspace.dependencies]
 nebula-proto      = { path = "crates/nebula-proto" }
+nebula-net        = { path = "crates/nebula-net" }
+nebula-coordinator = { path = "crates/nebula-coordinator" }
+nebula-agent      = { path = "crates/nebula-agent" }
+nebula-client     = { path = "crates/nebula-client" }
 nebula-core       = { path = "crates/nebula-core" }
 nebula-gpu        = { path = "crates/nebula-gpu" }
 nebula-serialize  = { path = "crates/nebula-serialize" }
@@ -67,3 +78,14 @@ thiserror = "2.0"
 log       = "0.4"
 bitflags  = "2"
 uuid      = { version = "1", features = ["v4", "serde"] }
+
+# ── Swarm ─────────────────────────────────────────────────────────────────────
+tokio         = { version = "1", features = ["full"] }
+snow          = "0.10"
+sha2          = "0.11"
+ed25519-dalek = "3"
+rand          = "0.9"
+clap          = { version = "4", features = ["derive", "env"] }
+tracing       = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+openraft      = { version = "=0.9.26", features = ["serde", "storage-v2"] }

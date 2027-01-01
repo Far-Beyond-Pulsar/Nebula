@@ -1,0 +1,370 @@
+//! What is said between the parts of a cluster.
+//!
+//! Every exchange is one [`Request`] and one [`Response`] on an encrypted
+//! connection. Clients, agents and administrators send to any coordinator; one
+//! that is not the leader answers [`Response::NotLeader`] and the sender goes
+//! there. Agents dial out: work reaches them in the answers to their
+//! heartbeats, which the leader may hold open until there is something to say
+//! (at most [`HOLD_MS`]). An agent also listens, only for blob requests.
+//!
+//! Which key a connection was made with says what it may send (see [`Role`]).
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    BlobId, BuildId, BuilderRef, Event, EventKind, Graph, JobId, LaneKind, Mismatch, Outcome,
+    PluginEntry, SetInfo, Settings,
+};
+
+/// Changes whenever a message does. Both ends must match.
+pub const PROTOCOL: u32 = 1;
+/// The longest a leader holds a heartbeat or event request before answering.
+pub const HOLD_MS: u64 = 500;
+/// The most blob bytes one message carries.
+pub const BLOB_CHUNK: usize = 1 << 20;
+
+/// Who a connection is, decided by the key it was made with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    /// Submits and follows builds (the submit key).
+    Client,
+    /// Also changes the plugin set and settings (the administrator key).
+    Admin,
+    /// Runs jobs (the cluster key).
+    Agent,
+    /// Another coordinator (the cluster key).
+    Peer,
+}
+
+/// What a job needs of the machine that runs it. Empty means anything.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Requirements {
+    /// "linux", "windows", "macos".
+    pub os: Option<String>,
+    /// "x86_64", "aarch64".
+    pub arch: Option<String>,
+    /// A toolchain the agent has ("rustc 1.99.1").
+    pub toolchain: Option<String>,
+    pub memory_bytes: u64,
+    pub video_memory_bytes: u64,
+}
+
+/// A build as a client sends it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Submission {
+    pub build: BuildId,
+    pub label: String,
+    /// Every job's `version` is set: work that cannot leave the process is not
+    /// submitted.
+    pub graph: Graph,
+    /// Each job's input, by [`JobId`]. Uploaded before the build is sent.
+    pub inputs: Vec<BlobId>,
+    /// Each job's requirements, by [`JobId`]; may be empty.
+    pub requirements: Vec<Requirements>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Verdict {
+    WillRun,
+    /// It runs, but some jobs have very few agents that can take them.
+    Slowly(Vec<String>),
+    /// Names what is missing.
+    WillNot(Vec<String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckAnswer {
+    pub set: u64,
+    pub verdict: Verdict,
+    pub mismatches: Vec<Mismatch>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobState {
+    Waiting,
+    Running { machine: String },
+    Done { outcome: Outcome, output: Option<BlobId> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildStatus {
+    pub build: BuildId,
+    /// The plugin set it was accepted under.
+    pub set: u64,
+    pub jobs: Vec<JobState>,
+    /// The names of the machines that events number, by `MachineId`.
+    pub machines: Vec<String>,
+}
+
+impl BuildStatus {
+    pub fn finished(&self) -> bool {
+        self.jobs
+            .iter()
+            .all(|job| matches!(job, JobState::Done { .. }))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gpu {
+    pub name: String,
+    pub video_memory_bytes: u64,
+}
+
+/// A job an agent holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Running {
+    pub build: BuildId,
+    pub job: JobId,
+    /// The term of the leader that gave it out.
+    pub term: u64,
+    pub lane: LaneKind,
+    pub index: u32,
+}
+
+/// What an agent says when it connects, and again to a new leader.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentInfo {
+    /// Unique in the cluster.
+    pub name: String,
+    /// Where others fetch blobs from it ("10.0.0.5:7450").
+    pub blob_addr: String,
+    pub os: String,
+    pub arch: String,
+    pub cpu_lanes: u32,
+    pub gpus: Vec<Gpu>,
+    pub memory_bytes: u64,
+    pub toolchains: Vec<String>,
+    pub host_version: Option<String>,
+    /// The plugin set it is ready for; 0 for none.
+    pub ready_set: u64,
+    /// The builders it can run without any plugin.
+    pub builtin: Vec<BuilderRef>,
+    pub running: Vec<Running>,
+    pub blobs: Vec<BlobId>,
+}
+
+/// Progress of a running job, as its agent saw it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentEvent {
+    pub build: BuildId,
+    pub job: JobId,
+    pub at_ns: u64,
+    /// `Step` or `Log`; the leader writes `Started` and `Finished`.
+    pub kind: EventKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Heartbeat {
+    pub name: String,
+    pub free_memory_bytes: u64,
+    /// Somebody is using the machine, so it takes no new work.
+    pub paused: bool,
+    pub ready_set: u64,
+    /// Why it is not ready for the current set, if it refused or failed.
+    pub sync_error: Option<String>,
+    pub running: Vec<Running>,
+    pub added_blobs: Vec<BlobId>,
+    pub dropped_blobs: Vec<BlobId>,
+    pub events: Vec<AgentEvent>,
+    /// Plugin sets it keeps for builds that may still run.
+    pub held_sets: Vec<u64>,
+}
+
+/// A job given to an agent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lease {
+    pub running: Running,
+    /// The plugin set its build was accepted under.
+    pub set: u64,
+    pub builder: BuilderRef,
+    pub input: BlobId,
+    /// The outputs of the jobs it needs, in their order.
+    pub needed: Vec<BlobId>,
+    /// Who holds each blob named above, by address.
+    pub sources: Vec<(BlobId, Vec<String>)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Orders {
+    pub term: u64,
+    /// The plugin sets to sync: the current one if the agent is not ready for
+    /// it, and older ones that leases still need.
+    pub sync: Vec<SetInfo>,
+    pub current_set: u64,
+    pub start: Vec<Lease>,
+    pub cancel: Vec<(BuildId, JobId)>,
+    /// Blobs to copy from another agent, so enough machines hold them.
+    pub copy: Vec<(BlobId, Vec<String>)>,
+    /// Sets no build needs any more.
+    pub forget_sets: Vec<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobResult {
+    pub name: String,
+    pub running: Running,
+    pub outcome: Outcome,
+    /// Present when it succeeded; the agent holds the blob.
+    pub output: Option<BlobId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStatus {
+    pub name: String,
+    pub os: String,
+    pub arch: String,
+    pub cpu_lanes: u32,
+    pub gpus: Vec<Gpu>,
+    pub memory_bytes: u64,
+    pub free_memory_bytes: u64,
+    pub running: u32,
+    pub ready_set: u64,
+    pub sync_error: Option<String>,
+    pub paused: bool,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorStatus {
+    pub id: u64,
+    pub addr: String,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildSummary {
+    pub build: BuildId,
+    pub label: String,
+    pub set: u64,
+    pub jobs: u32,
+    pub done: u32,
+    pub failed: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterStatus {
+    /// The cell this cluster is, if it is one of several.
+    pub cell: Option<String>,
+    pub term: u64,
+    pub leader: Option<String>,
+    pub coordinators: Vec<CoordinatorStatus>,
+    pub agents: Vec<AgentStatus>,
+    pub set: u64,
+    pub settings: Settings,
+    /// Newest first, unfinished before finished.
+    pub builds: Vec<BuildSummary>,
+    pub waiting_jobs: u64,
+}
+
+/// A change to the plugin set, which gets a new number.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PluginChange {
+    /// Add a plugin, or replace the one with its id. Its files are already
+    /// uploaded.
+    Put(PluginEntry),
+    Remove {
+        id: String,
+        /// The version is unsafe: cancel its jobs, forget its results and
+        /// fail its builds.
+        r#unsafe: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Request {
+    // Client (and admin).
+    Submit(Submission),
+    Cancel(BuildId),
+    /// Events numbered after `after`; held until there are some.
+    Events { build: BuildId, after: u64 },
+    Status(BuildId),
+    Plugins,
+    CheckBuild {
+        builders: Vec<BuilderRef>,
+        requirements: Vec<Requirements>,
+    },
+    /// Where each blob is, or where to upload it if nowhere.
+    Locate(Vec<BlobId>),
+    Cluster,
+
+    // Admin only.
+    ChangePlugins(PluginChange),
+    SetSettings(Settings),
+
+    // Agents only.
+    Register(Box<AgentInfo>),
+    Heartbeat(Box<Heartbeat>),
+    Finished(Box<JobResult>),
+
+    // Blobs, answered by agents.
+    HasBlobs(Vec<BlobId>),
+    /// A chunk of a blob being uploaded; the last one completes it if the
+    /// bytes hash to `blob`.
+    PutBlob {
+        blob: BlobId,
+        offset: u64,
+        total: u64,
+        data: Vec<u8>,
+    },
+    GetBlob { blob: BlobId, offset: u64 },
+
+    // Coordinators only: consensus and the batched copy of events, encoded by
+    // the coordinator.
+    Peer(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Location {
+    pub blob: BlobId,
+    /// Agents holding it.
+    pub holders: Vec<String>,
+    /// Agents it belongs on; upload to these.
+    pub belongs: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Response {
+    Ok,
+    /// Ask the coordinator at this address; `None` while there is no leader.
+    NotLeader(Option<String>),
+    /// The build is accepted (now or before), under this plugin set.
+    Accepted { set: u64 },
+    Refused(CheckAnswer),
+    Events {
+        events: Vec<Event>,
+        /// No more will come.
+        finished: bool,
+    },
+    Status(Box<BuildStatus>),
+    Plugins(Box<SetInfo>),
+    Checked(CheckAnswer),
+    Located(Vec<Location>),
+    Cluster(Box<ClusterStatus>),
+    /// Answers `ChangePlugins`: the new set's number.
+    Changed { set: u64 },
+    /// The leader does not know this agent: register again.
+    Unknown,
+    Orders(Box<Orders>),
+    Has(Vec<bool>),
+    Blob { total: u64, data: Vec<u8> },
+    Peer(Vec<u8>),
+    Denied,
+    Error(String),
+}
+
+impl Role {
+    /// Whether this role may send `request`.
+    pub fn may(self, request: &Request) -> bool {
+        use Request::*;
+        match request {
+            ChangePlugins(_) | SetSettings(_) => self == Role::Admin,
+            Submit(_) | Cancel(_) | Events { .. } | Status(_) | CheckBuild { .. } => {
+                matches!(self, Role::Client | Role::Admin)
+            }
+            Plugins | Cluster | Locate(_) => self != Role::Peer,
+            Register(_) | Heartbeat(_) | Finished(_) => self == Role::Agent,
+            HasBlobs(_) | PutBlob { .. } | GetBlob { .. } => self != Role::Peer,
+            Peer(_) => self == Role::Peer,
+        }
+    }
+}

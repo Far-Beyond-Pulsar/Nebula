@@ -1,0 +1,22 @@
+[package]
+name        = "nebula-agent"
+version     = "0.1.0"
+edition     = "2021"
+description = "Runs Nebula jobs on one machine."
+license     = "MIT OR Apache-2.0"
+authors     = ["Far Beyond Pulsar"]
+repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
+
+[dependencies]
+nebula-proto = { workspace = true }
+nebula-net = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+clap = { workspace = true }
+tracing-subscriber = { workspace = true }
+bincode = { workspace = true, features = ["std", "serde"] }
+
+[lints]
+workspace = true

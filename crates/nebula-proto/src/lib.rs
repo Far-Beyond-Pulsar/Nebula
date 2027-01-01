@@ -10,12 +10,18 @@
 //! leader or another) starts it once, and it resumes an event stream with the
 //! last sequence number it saw.
 
+mod blob;
 mod builder;
 mod event;
 mod graph;
+pub mod host;
 mod job;
+mod plugin;
+pub mod wire;
 
+pub use blob::BlobId;
 pub use builder::{BuilderInfo, BuilderRef, Mismatch, PluginSet};
 pub use event::{Event, EventKind, Outcome, Step};
 pub use graph::{Graph, GraphError};
 pub use job::{BuildId, JobId, JobSpec, LaneKind, MachineId};
+pub use plugin::{PluginEntry, PluginFile, Settings, SetInfo, signed_message};

@@ -1,0 +1,16 @@
+[package]
+name        = "nebula-testhost"
+version     = "0.1.0"
+edition     = "2021"
+description = "A builder host with pretend builders, for testing a cluster without the engine."
+license     = "MIT OR Apache-2.0"
+authors     = ["Far Beyond Pulsar"]
+repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
+
+[dependencies]
+nebula-proto = { workspace = true }
+serde = { workspace = true }
+bincode = { workspace = true, features = ["std", "serde"] }
+
+[lints]
+workspace = true

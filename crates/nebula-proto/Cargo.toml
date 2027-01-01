@@ -10,6 +10,7 @@ repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
 [dependencies]
 serde     = { workspace = true }
 thiserror = { workspace = true }
+sha2      = { workspace = true }
 uuid      = { workspace = true, features = ["serde", "v4"] }
 
 [lints]
