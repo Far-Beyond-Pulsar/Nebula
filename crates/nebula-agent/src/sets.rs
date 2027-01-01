@@ -1,0 +1,249 @@
+//! The plugin sets an agent has synced, each in a folder of its own.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nebula_proto::SetInfo;
+use tokio::sync::watch;
+
+use crate::{lock, Shared};
+
+/// How soon a set that failed to sync is tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(2);
+
+enum State {
+    Syncing,
+    Ready {
+        dir: PathBuf,
+        size: u64,
+        /// Its signatures were checked.
+        verified: bool,
+    },
+    Failed {
+        error: String,
+        at: Instant,
+    },
+}
+
+pub(crate) struct Sets {
+    root: PathBuf,
+    empty: PathBuf,
+    next_dir: AtomicU64,
+    states: Mutex<HashMap<u64, State>>,
+    changed: watch::Sender<()>,
+}
+
+/// What a heartbeat says about the sets.
+pub(crate) struct Report {
+    pub ready_set: u64,
+    pub sync_error: Option<String>,
+    pub held_sets: Vec<u64>,
+}
+
+impl Sets {
+    pub fn open(root: PathBuf) -> std::io::Result<Self> {
+        crate::remove_dir(&root)?;
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty)?;
+        Ok(Self {
+            root,
+            empty,
+            next_dir: AtomicU64::new(0),
+            states: Mutex::default(),
+            changed: watch::Sender::new(()),
+        })
+    }
+
+    /// A plugin folder with nothing in it.
+    pub fn empty_dir(&self) -> &Path {
+        &self.empty
+    }
+
+    /// The folder of a set, once its sync is over.
+    pub async fn dir(&self, number: u64) -> Result<PathBuf, String> {
+        let mut changed = self.changed.subscribe();
+        loop {
+            match lock(&self.states).get(&number) {
+                Some(State::Ready { dir, .. }) => return Ok(dir.clone()),
+                Some(State::Failed { error, .. }) => {
+                    return Err(format!("plugin set {number} is not synced: {error}"));
+                }
+                Some(State::Syncing) => {}
+                None => return Err(format!("plugin set {number} is not held here")),
+            }
+            changed.changed().await.map_err(|e| e.to_string())?;
+        }
+    }
+
+    pub fn report(&self, current: u64) -> Report {
+        let states = lock(&self.states);
+        let mut held_sets: Vec<u64> = states
+            .iter()
+            .filter(|(_, state)| matches!(state, State::Ready { .. }))
+            .map(|(&number, _)| number)
+            .collect();
+        held_sets.sort_unstable();
+        let ready_set = if held_sets.contains(&current) {
+            current
+        } else {
+            held_sets.last().copied().unwrap_or(0)
+        };
+        let sync_error = match states.get(&current) {
+            Some(State::Failed { error, .. }) => Some(error.clone()),
+            _ => None,
+        };
+        Report {
+            ready_set,
+            sync_error,
+            held_sets,
+        }
+    }
+
+    fn remove(&self, shared: &Shared, number: u64) {
+        shared.hosts.forget(number);
+        if let Some(State::Ready { dir, .. }) = lock(&self.states).remove(&number) {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Drop the sets no build needs, apart from those running jobs use.
+    pub fn forget(&self, shared: &Shared, numbers: &[u64], in_use: &HashSet<u64>) {
+        for &number in numbers {
+            if !in_use.contains(&number) {
+                self.remove(shared, number);
+            }
+        }
+    }
+
+    /// Remove the oldest sets until they fit the limit.
+    fn trim(&self, shared: &Shared, keep: u64) {
+        let in_use = crate::jobs::sets_in_use(shared);
+        loop {
+            let oldest = {
+                let states = lock(&self.states);
+                let ready = states.iter().filter_map(|(&number, state)| match state {
+                    State::Ready { size, .. } => Some((number, *size)),
+                    _ => None,
+                });
+                if ready.clone().map(|(_, size)| size).sum::<u64>() <= shared.config.set_limit {
+                    return;
+                }
+                ready
+                    .map(|(number, _)| number)
+                    .filter(|number| *number != keep && !in_use.contains(number))
+                    .min()
+            };
+            let Some(oldest) = oldest else { return };
+            self.remove(shared, oldest);
+        }
+    }
+}
+
+/// Start syncing `info`, unless it is synced or being synced.
+pub(crate) fn request(shared: &Arc<Shared>, info: SetInfo) {
+    let require = shared.config.require_signed || info.settings.require_signed_plugins;
+    let number = info.number;
+    let old = {
+        let mut states = lock(&shared.sets.states);
+        match states.get(&number) {
+            Some(State::Syncing) => return,
+            Some(State::Ready { verified, .. }) if *verified || !require => return,
+            Some(State::Failed { at, .. }) if at.elapsed() < RETRY_AFTER => return,
+            _ => states.insert(number, State::Syncing),
+        }
+    };
+    if let Some(State::Ready { dir, .. }) = old {
+        shared.hosts.forget(number);
+        let _ = fs::remove_dir_all(dir);
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let sets = &shared.sets;
+        let n = sets.next_dir.fetch_add(1, Ordering::Relaxed);
+        let dir = sets.root.join(format!("{number}-{n}"));
+        let state = match sync(&shared, &info, require, &dir).await {
+            Ok(size) => State::Ready {
+                dir,
+                size,
+                verified: require,
+            },
+            Err(error) => {
+                tracing::warn!("plugin set {number}: {error}");
+                let _ = fs::remove_dir_all(&dir);
+                State::Failed {
+                    error,
+                    at: Instant::now(),
+                }
+            }
+        };
+        lock(&sets.states).insert(number, state);
+        sets.trim(&shared, number);
+        sets.changed.send_replace(());
+        shared.outbox.poke();
+    });
+}
+
+/// Whether a plugin file's name stays inside the folder it is put in.
+fn plain_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(part)) if part == name) && parts.next().is_none()
+}
+
+/// Put this platform's files of `info` into `dir`; returns their size.
+async fn sync(shared: &Shared, info: &SetInfo, require: bool, dir: &Path) -> Result<u64, String> {
+    let platform = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let mut names = HashSet::new();
+    let mut files = Vec::new();
+    let mut size = 0u64;
+    for plugin in &info.plugins {
+        for (index, file) in plugin.files.iter().enumerate() {
+            if file.platform != platform {
+                continue;
+            }
+            let what = format!("{} {}: {}", plugin.id, plugin.version, file.name);
+            let Some(host_version) = &shared.host_version else {
+                return Err("this agent has no builder host".into());
+            };
+            if plugin.host_version != *host_version {
+                return Err(format!(
+                    "{what} was built for host {}, not {host_version}",
+                    plugin.host_version
+                ));
+            }
+            if require {
+                let Some(key) = &shared.config.public_key else {
+                    return Err(
+                        "signed plugins are required and this agent has no public key".into(),
+                    );
+                };
+                if !key.verify(plugin, index) {
+                    return Err(format!("{what} is not signed by this agent's key"));
+                }
+            }
+            if !plain_name(&file.name) || !names.insert(file.name.as_str()) {
+                return Err(format!("{what} has a name that cannot be used"));
+            }
+            size = size.saturating_add(file.size);
+            files.push(file);
+        }
+    }
+    if size > shared.config.set_limit {
+        return Err(format!(
+            "the set's {size} bytes are over this agent's limit"
+        ));
+    }
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for file in files {
+        let _pin = shared.store.pin(file.blob);
+        let from = shared.blobs.fetch(&shared.cluster, file.blob, &[]).await?;
+        let to = dir.join(&file.name);
+        if fs::hard_link(&from, &to).is_err() {
+            fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(size)
+}

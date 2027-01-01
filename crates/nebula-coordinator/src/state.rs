@@ -1,0 +1,550 @@
+//! What the coordinators agree on: the state the Raft log is applied to.
+//!
+//! Applying is deterministic (ordered maps, no clock, limits that are
+//! constants), so every coordinator holds the same state after the same log.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use nebula_proto::wire::{PluginChange, Requirements, Submission};
+use nebula_proto::{
+    BlobId, BuildId, BuilderRef, Graph, JobId, Outcome, PluginEntry, SetInfo, Settings,
+};
+use serde::{Deserialize, Serialize};
+
+/// The most jobs one build may have.
+pub const MAX_BUILD_JOBS: usize = 100_000;
+/// The largest encoded submission, which also bounds one log entry.
+pub const MAX_SUBMISSION_BYTES: usize = 8 << 20;
+/// The most jobs of unfinished builds held at once.
+pub const MAX_OPEN_JOBS: usize = 200_000;
+/// The most bytes of unfinished submissions held at once, which with the other
+/// limits bounds the snapshot.
+pub const MAX_OPEN_BYTES: usize = 32 << 20;
+/// The most finished builds remembered.
+pub const MAX_FINISHED_BUILDS: usize = 128;
+/// The most jobs the remembered finished builds have between them; the newest
+/// one is kept whatever its size.
+const MAX_FINISHED_JOBS: usize = 500_000;
+/// The most finished job results remembered for the cache.
+pub const MAX_RESULTS: usize = 50_000;
+/// The longest failure message kept.
+const MAX_MESSAGE_BYTES: usize = 512;
+
+/// A change to the state, as it is written in the log.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Command {
+    /// Accept a build under the plugin set `set`, which the leader checked it
+    /// against.
+    Submit {
+        submission: Box<Submission>,
+        set: u64,
+    },
+    /// Results of jobs. Results for jobs that are done already are ignored.
+    Finish(Vec<Report>),
+    Cancel(BuildId),
+    ChangePlugins(Box<PluginChange>),
+    SetSettings(Settings),
+}
+
+/// How one job ended.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Report {
+    pub build: BuildId,
+    pub job: JobId,
+    pub outcome: Outcome,
+    pub output: Option<BlobId>,
+}
+
+/// What applying a command did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Applied {
+    #[default]
+    Done,
+    Accepted {
+        set: u64,
+    },
+    /// The plugin set changed since the leader checked the build: check again.
+    Stale,
+    Changed {
+        set: u64,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Done {
+    pub outcome: Outcome,
+    pub output: Option<BlobId>,
+}
+
+/// What is needed to run a build, dropped once it is finished.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Work {
+    pub graph: Graph,
+    pub inputs: Vec<BlobId>,
+    pub requirements: Vec<Requirements>,
+    /// Encoded size of the submission.
+    pub bytes: usize,
+}
+
+impl Work {
+    pub fn builder(&self, job: usize) -> BuilderRef {
+        let spec = &self.graph.jobs()[job];
+        BuilderRef {
+            id: spec.kind.clone(),
+            version: spec.version,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Build {
+    pub label: String,
+    /// The plugin set it was accepted under.
+    pub set: u64,
+    /// The term of the leader that accepted it.
+    pub term: u64,
+    /// Its place in the order of acceptance.
+    pub order: u64,
+    /// Its place in the order of finishing.
+    pub finished: Option<u64>,
+    pub jobs: Vec<Option<Done>>,
+    pub work: Option<Work>,
+    /// How many of `jobs` are done, and of those how many did not succeed.
+    pub done: u32,
+    pub failed: u32,
+}
+
+impl Build {
+    fn end(&mut self, job: usize, outcome: Outcome, output: Option<BlobId>) {
+        self.done += 1;
+        self.failed += u32::from(!outcome.is_success());
+        self.jobs[job] = Some(Done { outcome, output });
+    }
+
+    /// The outputs of the jobs `job` needs, in their order.
+    pub fn needed(&self, job: usize) -> Vec<BlobId> {
+        let Some(work) = &self.work else {
+            return Vec::new();
+        };
+        work.graph.jobs()[job]
+            .needs
+            .iter()
+            .filter_map(|need| self.jobs[need.0 as usize].as_ref()?.output)
+            .collect()
+    }
+}
+
+/// A remembered result of a job.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cached {
+    pub builder: BuilderRef,
+    pub output: BlobId,
+}
+
+/// The name of the work a job does: two jobs with the same key give the same
+/// output.
+pub fn result_key(builder: &BuilderRef, input: BlobId, needed: &[BlobId]) -> BlobId {
+    let mut bytes = Vec::with_capacity(builder.id.len() + 8 + 32 * (needed.len() + 1));
+    bytes.extend_from_slice(&(builder.id.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(builder.id.as_bytes());
+    bytes.extend_from_slice(&builder.version.to_le_bytes());
+    bytes.extend_from_slice(&input.0);
+    for blob in needed {
+        bytes.extend_from_slice(&blob.0);
+    }
+    BlobId::of(&bytes)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct State {
+    /// The current plugin set and the older ones unfinished builds need. Set 0
+    /// is the empty one a new cluster starts with.
+    sets: BTreeMap<u64, Vec<PluginEntry>>,
+    pub current: u64,
+    pub settings: Settings,
+    pub builds: BTreeMap<BuildId, Build>,
+    pub results: BTreeMap<BlobId, Cached>,
+    /// The keys of `results`, oldest first.
+    result_order: VecDeque<BlobId>,
+    /// Counts acceptances and finishes.
+    clock: u64,
+}
+
+impl State {
+    /// The plugins of a retained set.
+    pub fn plugins(&self, set: u64) -> &[PluginEntry] {
+        self.sets.get(&set).map_or(&[], Vec::as_slice)
+    }
+
+    /// The numbers of the retained sets, the current one included.
+    pub fn retained_sets(&self) -> BTreeSet<u64> {
+        let mut sets: BTreeSet<u64> = self.sets.keys().copied().collect();
+        sets.insert(self.current);
+        sets
+    }
+
+    pub fn set_info(&self, set: u64) -> SetInfo {
+        SetInfo {
+            number: set,
+            plugins: self.plugins(set).to_vec(),
+            settings: self.settings.clone(),
+        }
+    }
+
+    pub fn open_builds(&self) -> impl Iterator<Item = (&BuildId, &Build)> {
+        self.builds.iter().filter(|(_, b)| b.finished.is_none())
+    }
+
+    /// Apply a command that the leader of `term` wrote.
+    pub fn apply(&mut self, term: u64, command: Command) -> Applied {
+        match command {
+            Command::Submit { submission, set } => self.submit(term, *submission, set),
+            Command::Finish(reports) => {
+                for report in reports {
+                    self.finish(report);
+                }
+                Applied::Done
+            }
+            Command::Cancel(build) => {
+                if !self.builds.contains_key(&build) {
+                    return Applied::Error("unknown build".into());
+                }
+                self.fail_rest(build, "cancelled");
+                Applied::Done
+            }
+            Command::ChangePlugins(change) => self.change_plugins(*change),
+            Command::SetSettings(settings) => {
+                if settings != self.settings {
+                    // A new number, so that agents sync and learn of it.
+                    let plugins = self.plugins(self.current).to_vec();
+                    self.settings = settings;
+                    self.add_set(plugins);
+                }
+                Applied::Done
+            }
+        }
+    }
+
+    fn submit(&mut self, term: u64, submission: Submission, set: u64) -> Applied {
+        if let Some(build) = self.builds.get(&submission.build) {
+            return Applied::Accepted { set: build.set };
+        }
+        if set != self.current {
+            return Applied::Stale;
+        }
+        let bytes = encoded_size(&submission);
+        let (jobs, held) = self
+            .open_builds()
+            .filter_map(|(_, b)| Some((b.jobs.len(), b.work.as_ref()?.bytes)))
+            .fold((0, 0), |(j, h), (jobs, bytes)| (j + jobs, h + bytes));
+        if jobs + submission.graph.len() > MAX_OPEN_JOBS || held + bytes > MAX_OPEN_BYTES {
+            return Applied::Error("the cluster holds as many unfinished jobs as it can".into());
+        }
+        self.clock += 1;
+        let id = submission.build;
+        self.builds.insert(
+            id,
+            Build {
+                label: submission.label,
+                set,
+                term,
+                order: self.clock,
+                finished: None,
+                jobs: vec![None; submission.graph.len()],
+                work: Some(Work {
+                    graph: submission.graph,
+                    inputs: submission.inputs,
+                    requirements: submission.requirements,
+                    bytes,
+                }),
+                done: 0,
+                failed: 0,
+            },
+        );
+        self.settle(id);
+        Applied::Accepted { set }
+    }
+
+    fn finish(&mut self, report: Report) {
+        let Some(build) = self.builds.get_mut(&report.build) else {
+            return;
+        };
+        let job = report.job.0 as usize;
+        if !matches!(build.jobs.get(job), Some(None)) {
+            return;
+        }
+        let mut outcome = report.outcome;
+        if let Outcome::Failed(message) = &mut outcome {
+            truncate(message, MAX_MESSAGE_BYTES);
+        }
+        let success = outcome.is_success();
+        let output = report.output.filter(|_| success);
+        build.end(job, outcome, output);
+        let mut cached = None;
+        if let (Some(output), Some(work)) = (output, &build.work) {
+            let builder = work.builder(job);
+            let key = result_key(&builder, work.inputs[job], &build.needed(job));
+            cached = Some((key, Cached { builder, output }));
+        }
+        if !success {
+            // Needs point backwards, so one pass skips the whole chain.
+            let skipped = build.work.as_ref().map_or_else(Vec::new, |work| {
+                let mut lost = vec![false; build.jobs.len()];
+                lost[job] = true;
+                let mut skipped = Vec::new();
+                for (i, spec) in work.graph.jobs().iter().enumerate().skip(job + 1) {
+                    if build.jobs[i].is_none() && spec.needs.iter().any(|n| lost[n.0 as usize]) {
+                        lost[i] = true;
+                        skipped.push(i);
+                    }
+                }
+                skipped
+            });
+            for i in skipped {
+                build.end(i, Outcome::Skipped, None);
+            }
+        }
+        if let Some((key, cached)) = cached {
+            if self.results.insert(key, cached).is_none() {
+                self.result_order.push_back(key);
+            }
+            while self.results.len() > MAX_RESULTS {
+                let Some(oldest) = self.result_order.pop_front() else {
+                    break;
+                };
+                self.results.remove(&oldest);
+            }
+        }
+        self.settle(report.build);
+    }
+
+    /// End every job of `build` that is not done as failed with `reason`.
+    fn fail_rest(&mut self, id: BuildId, reason: &str) {
+        let Some(build) = self.builds.get_mut(&id) else {
+            return;
+        };
+        let mut reason = reason.to_string();
+        truncate(&mut reason, MAX_MESSAGE_BYTES);
+        for job in 0..build.jobs.len() {
+            if build.jobs[job].is_none() {
+                build.end(job, Outcome::Failed(reason.clone()), None);
+            }
+        }
+        self.settle(id);
+    }
+
+    /// If every job of `id` is done, drop what was only needed to run it and
+    /// forget builds and sets that are now too old.
+    fn settle(&mut self, id: BuildId) {
+        let Some(build) = self.builds.get_mut(&id) else {
+            return;
+        };
+        if build.finished.is_some() || (build.done as usize) < build.jobs.len() {
+            return;
+        }
+        self.clock += 1;
+        build.finished = Some(self.clock);
+        build.work = None;
+        let newest_first: BTreeMap<std::cmp::Reverse<u64>, (BuildId, usize)> = self
+            .builds
+            .iter()
+            .filter_map(|(id, b)| Some((std::cmp::Reverse(b.finished?), (*id, b.jobs.len()))))
+            .collect();
+        let mut jobs = 0;
+        for (i, (id, count)) in newest_first.values().enumerate() {
+            jobs += count;
+            if i >= MAX_FINISHED_BUILDS || (i > 0 && jobs > MAX_FINISHED_JOBS) {
+                self.builds.remove(id);
+            }
+        }
+        self.prune_sets();
+    }
+
+    fn prune_sets(&mut self) {
+        let mut needed: BTreeSet<u64> = self.open_builds().map(|(_, b)| b.set).collect();
+        needed.insert(self.current);
+        self.sets.retain(|set, _| needed.contains(set));
+    }
+
+    fn add_set(&mut self, plugins: Vec<PluginEntry>) {
+        self.current += 1;
+        self.sets.insert(self.current, plugins);
+        self.prune_sets();
+    }
+
+    fn change_plugins(&mut self, change: PluginChange) -> Applied {
+        let mut plugins = self.plugins(self.current).to_vec();
+        match change {
+            PluginChange::Put(entry) => {
+                if !plugins.contains(&entry) {
+                    plugins.retain(|p| p.id != entry.id);
+                    plugins.push(entry);
+                    plugins.sort_by(|a, b| a.id.cmp(&b.id));
+                    self.add_set(plugins);
+                }
+            }
+            PluginChange::Remove { id, r#unsafe } => {
+                let present = plugins.iter().any(|p| p.id == id);
+                plugins.retain(|p| p.id != id);
+                if let Some(reason) = r#unsafe {
+                    self.purge_unsafe(&id, &reason);
+                }
+                if present {
+                    self.add_set(plugins);
+                }
+            }
+        }
+        Applied::Changed { set: self.current }
+    }
+
+    /// Fail the builds that use the builders of plugin `id`, forget their
+    /// results and take the plugin out of every retained set.
+    fn purge_unsafe(&mut self, id: &str, reason: &str) {
+        let of_plugin = |plugins: &[PluginEntry]| -> BTreeSet<BuilderRef> {
+            plugins
+                .iter()
+                .filter(|p| p.id == id)
+                .flat_map(|p| p.builders.iter().map(|b| b.builder.clone()))
+                .collect()
+        };
+        let mut all = BTreeSet::new();
+        for plugins in self.sets.values() {
+            all.extend(of_plugin(plugins));
+        }
+        let failing: Vec<BuildId> = self
+            .open_builds()
+            .filter(|(_, build)| {
+                let builders = of_plugin(self.plugins(build.set));
+                build.work.as_ref().is_some_and(|work| {
+                    (0..build.jobs.len()).any(|j| builders.contains(&work.builder(j)))
+                })
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for plugins in self.sets.values_mut() {
+            plugins.retain(|p| p.id != id);
+        }
+        let reason = format!("plugin {id} was removed as unsafe: {reason}");
+        for build in failing {
+            self.fail_rest(build, &reason);
+        }
+        self.results.retain(|_, c| !all.contains(&c.builder));
+        let results = &self.results;
+        self.result_order.retain(|key| results.contains_key(key));
+    }
+}
+
+/// How many bytes `value` takes when encoded.
+pub fn encoded_size(value: &impl Serialize) -> usize {
+    crate::codec::encode(value).len()
+}
+
+/// Cut `text` to at most `max` bytes, at a character boundary.
+pub fn truncate(text: &mut String, max: usize) {
+    if text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nebula_proto::{BuilderInfo, JobSpec, LaneKind};
+
+    use super::*;
+
+    fn submission(jobs: &[&[u32]]) -> Submission {
+        let mut graph = Graph::new();
+        for needs in jobs {
+            let mut job = JobSpec::new("j", "k", LaneKind::Cpu);
+            job.version = 1;
+            job.needs = needs.iter().map(|&n| JobId(n)).collect();
+            graph.add(job).unwrap();
+        }
+        Submission {
+            build: BuildId::new(),
+            label: "b".into(),
+            inputs: (0..jobs.len()).map(|i| BlobId::of(&[i as u8])).collect(),
+            graph,
+            requirements: Vec::new(),
+        }
+    }
+
+    fn accept(state: &mut State, submission: Submission) -> BuildId {
+        let id = submission.build;
+        let set = state.current;
+        let command = Command::Submit {
+            submission: Box::new(submission),
+            set,
+        };
+        assert_eq!(state.apply(1, command), Applied::Accepted { set });
+        id
+    }
+
+    #[test]
+    fn a_failure_skips_the_chain_and_results_are_idempotent() {
+        let mut state = State::default();
+        let id = accept(&mut state, submission(&[&[], &[0], &[1], &[]]));
+        let report = |job, outcome| {
+            Command::Finish(vec![Report {
+                build: id,
+                job: JobId(job),
+                outcome,
+                output: None,
+            }])
+        };
+        state.apply(1, report(0, Outcome::Failed("no".into())));
+        state.apply(1, report(0, Outcome::Succeeded));
+        let build = &state.builds[&id];
+        assert_eq!((build.done, build.failed), (3, 3));
+        assert_eq!(build.jobs[2].as_ref().unwrap().outcome, Outcome::Skipped);
+        state.apply(1, report(3, Outcome::Succeeded));
+        assert!(state.builds[&id].finished.is_some());
+        assert!(state.builds[&id].work.is_none());
+    }
+
+    #[test]
+    fn unsafe_removal_fails_builds_and_forgets_results() {
+        let mut state = State::default();
+        let entry = PluginEntry {
+            id: "p".into(),
+            version: "1".into(),
+            host_version: "h".into(),
+            builders: vec![BuilderInfo {
+                builder: BuilderRef {
+                    id: "k".into(),
+                    version: 1,
+                },
+                plugin: "p".into(),
+                lane: LaneKind::Cpu,
+            }],
+            files: Vec::new(),
+        };
+        let put = Command::ChangePlugins(Box::new(PluginChange::Put(entry)));
+        assert_eq!(state.apply(1, put.clone()), Applied::Changed { set: 1 });
+        assert_eq!(state.apply(1, put), Applied::Changed { set: 1 });
+        let id = accept(&mut state, submission(&[&[], &[]]));
+        state.apply(
+            1,
+            Command::Finish(vec![Report {
+                build: id,
+                job: JobId(0),
+                outcome: Outcome::Succeeded,
+                output: Some(BlobId::of(b"out")),
+            }]),
+        );
+        assert_eq!(state.results.len(), 1);
+        let remove = Command::ChangePlugins(Box::new(PluginChange::Remove {
+            id: "p".into(),
+            r#unsafe: Some("bad".into()),
+        }));
+        assert_eq!(state.apply(1, remove), Applied::Changed { set: 2 });
+        assert!(state.results.is_empty());
+        assert_eq!(state.builds[&id].failed, 1);
+        assert_eq!(state.retained_sets(), BTreeSet::from([2]));
+    }
+}

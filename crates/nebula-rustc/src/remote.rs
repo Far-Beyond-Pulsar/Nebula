@@ -1,0 +1,162 @@
+//! Sending one compile to the cluster as a build of one job.
+
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use nebula_client::{Client, Keys};
+use nebula_proto::wire::{JobState, Requirements, Submission, Verdict};
+use nebula_proto::{BlobId, BuildId, EventKind, Graph, JobSpec, LaneKind};
+use tokio::task::JoinSet;
+use tokio::time::{timeout, timeout_at, Instant};
+
+use crate::config::Config;
+use crate::gather::Gathered;
+use crate::manifest::{builder_ref, decode, encode, Answer, BUILDER_VERSION};
+
+/// How long to wait for a coordinator before compiling here instead.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How many files are uploaded at once.
+const UPLOADS: usize = 16;
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// How long one coordinator gets to take a connection.
+const CONNECT: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Whether any coordinator takes a connection. Asked before anything is done
+/// for the cluster, so that one that is down costs a compile next to nothing.
+pub fn reachable(config: &Config) -> bool {
+    config.coordinators.iter().any(|addr| {
+        addr.to_socket_addrs().is_ok_and(|mut found| {
+            found.any(|socket| TcpStream::connect_timeout(&socket, CONNECT).is_ok())
+        })
+    })
+}
+
+async fn upload_missing(
+    client: &Arc<Client>,
+    blobs: impl Iterator<Item = (BlobId, PathBuf)>,
+) -> Result<(), Error> {
+    let blobs: Vec<_> = blobs.collect();
+    let held: std::collections::HashSet<BlobId> = client
+        .locate(blobs.iter().map(|(blob, _)| *blob).collect())
+        .await?
+        .into_iter()
+        .filter(|location| !location.holders.is_empty())
+        .map(|location| location.blob)
+        .collect();
+    let mut uploads = JoinSet::new();
+    for (blob, path) in blobs {
+        if held.contains(&blob) {
+            continue;
+        }
+        if uploads.len() >= UPLOADS {
+            if let Some(done) = uploads.join_next().await {
+                done??;
+            }
+        }
+        let client = client.clone();
+        uploads.spawn(async move {
+            let sent = client.upload_file(&path).await?;
+            if sent != blob {
+                return Err::<(), Error>(format!("{} changed", path.display()).into());
+            }
+            Ok(())
+        });
+    }
+    while let Some(done) = uploads.join_next().await {
+        done??;
+    }
+    Ok(())
+}
+
+/// Wait for the job of `build` to end, giving up if no agent takes it in time
+/// or it then takes too long.
+async fn wait(client: &Client, config: &Config, build: BuildId) -> Result<(), Error> {
+    let mut events = client.follow(build);
+    let mut deadline = Instant::now() + config.queue;
+    let mut started = false;
+    while let Some(event) = timeout_at(deadline, events.next()).await.map_err(|_| {
+        if started {
+            "the job took too long"
+        } else {
+            "no agent took the job"
+        }
+    })?? {
+        if matches!(event.kind, EventKind::Started { .. }) && !started {
+            started = true;
+            deadline = Instant::now() + config.run;
+        }
+    }
+    Ok(())
+}
+
+async fn send(config: &Config, title: &str, gathered: Gathered) -> Result<Answer, Error> {
+    let key = config.submit_key.clone().ok_or("no NEBULA_SUBMIT_KEY")?;
+    let keys = Keys {
+        submit: Some(key),
+        ..Keys::default()
+    };
+    let client = Arc::new(
+        timeout(
+            PATIENCE,
+            Client::connect_with(config.coordinators.clone(), &keys, PATIENCE),
+        )
+        .await
+        .map_err(|_| "no coordinator answered")??,
+    );
+    let manifest = gathered.manifest;
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+    let requirements = Requirements {
+        os: Some(os.into()),
+        arch: Some(arch.into()),
+        toolchain: Some(manifest.toolchain.clone()),
+        ..Requirements::default()
+    };
+    // Ask before uploading anything.
+    let check = client
+        .check_build(vec![builder_ref()], vec![requirements.clone()])
+        .await?;
+    if let Verdict::WillNot(reasons) = check.verdict {
+        return Err(format!("the cluster will not run it: {}", reasons.join("; ")).into());
+    }
+    upload_missing(&client, gathered.blobs.into_iter()).await?;
+    let input = client.upload(encode(&manifest)?).await?;
+
+    let mut graph = Graph::new();
+    let mut job = JobSpec::new(title, builder_ref().id, LaneKind::Cpu);
+    job.version = BUILDER_VERSION;
+    let job = graph.add(job)?;
+    let build = BuildId::new();
+    client
+        .submit(&Submission {
+            build,
+            label: title.to_owned(),
+            graph,
+            inputs: vec![input],
+            requirements: vec![requirements],
+        })
+        .await?;
+    if let Err(error) = wait(&client, config, build).await {
+        let _ = client.cancel(build).await;
+        return Err(error);
+    }
+    let status = client.status(build).await?;
+    let output = match status.jobs.get(job.0 as usize) {
+        Some(JobState::Done {
+            output: Some(output),
+            outcome,
+        }) if outcome.is_success() => *output,
+        other => return Err(format!("the job did not succeed: {other:?}").into()),
+    };
+    Ok(decode(&client.download(output).await?)?)
+}
+
+/// Run `gathered` on the cluster.
+pub fn compile(config: &Config, title: &str, gathered: Gathered) -> Result<Answer, Error> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(send(config, title, gathered))
+}

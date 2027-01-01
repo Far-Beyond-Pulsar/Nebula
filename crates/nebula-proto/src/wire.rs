@@ -82,8 +82,13 @@ pub struct CheckAnswer {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobState {
     Waiting,
-    Running { machine: String },
-    Done { outcome: Outcome, output: Option<BlobId> },
+    Running {
+        machine: String,
+    },
+    Done {
+        outcome: Outcome,
+        output: Option<BlobId>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,7 +281,10 @@ pub enum Request {
     Submit(Submission),
     Cancel(BuildId),
     /// Events numbered after `after`; held until there are some.
-    Events { build: BuildId, after: u64 },
+    Events {
+        build: BuildId,
+        after: u64,
+    },
     Status(BuildId),
     Plugins,
     CheckBuild {
@@ -306,7 +314,10 @@ pub enum Request {
         total: u64,
         data: Vec<u8>,
     },
-    GetBlob { blob: BlobId, offset: u64 },
+    GetBlob {
+        blob: BlobId,
+        offset: u64,
+    },
 
     // Coordinators only: consensus and the batched copy of events, encoded by
     // the coordinator.
@@ -328,7 +339,9 @@ pub enum Response {
     /// Ask the coordinator at this address; `None` while there is no leader.
     NotLeader(Option<String>),
     /// The build is accepted (now or before), under this plugin set.
-    Accepted { set: u64 },
+    Accepted {
+        set: u64,
+    },
     Refused(CheckAnswer),
     Events {
         events: Vec<Event>,
@@ -341,12 +354,17 @@ pub enum Response {
     Located(Vec<Location>),
     Cluster(Box<ClusterStatus>),
     /// Answers `ChangePlugins`: the new set's number.
-    Changed { set: u64 },
+    Changed {
+        set: u64,
+    },
     /// The leader does not know this agent: register again.
     Unknown,
     Orders(Box<Orders>),
     Has(Vec<bool>),
-    Blob { total: u64, data: Vec<u8> },
+    Blob {
+        total: u64,
+        data: Vec<u8>,
+    },
     Peer(Vec<u8>),
     Denied,
     Error(String),

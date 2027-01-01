@@ -10,7 +10,13 @@ repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
 [dependencies]
 nebula-proto = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 bincode = { workspace = true, features = ["std", "serde"] }
+
+[dev-dependencies]
+nebula-agent = { workspace = true }
+nebula-net = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

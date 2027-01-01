@@ -1,0 +1,82 @@
+//! What the wrapper is told, all through the environment, since cargo gives a
+//! wrapper no arguments of its own.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use nebula_net::Key;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    /// `NEBULA_COORDINATORS`: addresses, separated by commas. Without it
+    /// everything is compiled here.
+    pub coordinators: Vec<String>,
+    /// `NEBULA_SUBMIT_KEY`.
+    pub submit_key: Option<Key>,
+    /// `NEBULA_RUSTC_MIN_SOURCE_KB`: a crate with less Rust than this is
+    /// compiled here.
+    pub min_source_bytes: u64,
+    /// `NEBULA_RUSTC_MAX_INPUT_MB`: a compile that reads more than this is not
+    /// sent.
+    pub max_input_bytes: u64,
+    /// `NEBULA_RUSTC_QUEUE_MS`: how long to wait for an agent to take the job.
+    pub queue: Duration,
+    /// `NEBULA_RUSTC_TIMEOUT_MS`: how long the job may then take.
+    pub run: Duration,
+    /// `NEBULA_RUSTC_CACHE`: a program that compiles here are run through,
+    /// as `sccache rustc ...`.
+    pub cache: Option<PathBuf>,
+    /// `NEBULA_RUSTC_LOG`: the file that says why each compile ran where it
+    /// did.
+    pub log: Option<PathBuf>,
+}
+
+impl Config {
+    pub fn from_env() -> Self {
+        Self::read(|name| std::env::var(name).ok())
+    }
+
+    fn read(var: impl Fn(&str) -> Option<String>) -> Self {
+        let number = |name: &str, default: u64| {
+            var(name)
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(default)
+        };
+        Self {
+            coordinators: var("NEBULA_COORDINATORS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            submit_key: var("NEBULA_SUBMIT_KEY").and_then(|k| k.parse().ok()),
+            min_source_bytes: number("NEBULA_RUSTC_MIN_SOURCE_KB", 64) * 1024,
+            max_input_bytes: number("NEBULA_RUSTC_MAX_INPUT_MB", 512) << 20,
+            queue: Duration::from_millis(number("NEBULA_RUSTC_QUEUE_MS", 10_000)),
+            run: Duration::from_millis(number("NEBULA_RUSTC_TIMEOUT_MS", 600_000)),
+            cache: var("NEBULA_RUSTC_CACHE")
+                .filter(|c| !c.is_empty())
+                .map(PathBuf::from),
+            log: var("NEBULA_RUSTC_LOG").map(PathBuf::from),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_come_from_variables() {
+        let c = Config::read(|name| match name {
+            "NEBULA_COORDINATORS" => Some("a:1, b:2,".into()),
+            "NEBULA_RUSTC_MIN_SOURCE_KB" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(c.coordinators, ["a:1", "b:2"]);
+        assert_eq!(c.min_source_bytes, 1024);
+        assert_eq!(c.queue, Duration::from_secs(10));
+        assert!(c.submit_key.is_none() && c.log.is_none() && c.cache.is_none());
+    }
+}

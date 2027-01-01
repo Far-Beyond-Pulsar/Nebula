@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use nebula_net::{Cluster, Conn, Handler, Key, Keys, serve, sign};
+use nebula_net::{serve, sign, Cluster, Conn, Handler, Key, Keys};
 use nebula_proto::wire::{Request, Response, Role};
 use nebula_proto::{BlobId, PluginEntry, PluginFile};
 use tokio::net::TcpListener;
@@ -40,15 +40,14 @@ async fn only_the_right_key_gets_in_and_roles_are_kept() {
     let keys = keys();
     let addr = start(keys.clone(), Response::Ok).await;
     let submit = keys.submit.clone().unwrap();
-    assert!(Conn::connect(&addr, Role::Client, &Key::generate()).await.is_err());
+    assert!(Conn::connect(&addr, Role::Client, &Key::generate())
+        .await
+        .is_err());
     assert!(Conn::connect(&addr, Role::Admin, &submit).await.is_err());
     let mut conn = Conn::connect(&addr, Role::Client, &submit).await.unwrap();
-    let denied = Cluster::exchange(
-        &mut conn,
-        &Request::SetSettings(Default::default()),
-    )
-    .await
-    .unwrap();
+    let denied = Cluster::exchange(&mut conn, &Request::SetSettings(Default::default()))
+        .await
+        .unwrap();
     assert_eq!(denied, Response::Denied);
 }
 

@@ -1,0 +1,1208 @@
+//! The scheduler: agents, their leases and where blobs are. It is leader
+//! memory, rebuilt from what agents report, and does no I/O: heartbeats,
+//! results and the clock go in, and orders and results to be agreed on come
+//! out. Times are milliseconds from any fixed origin.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use nebula_proto::wire::{
+    AgentInfo, AgentStatus, CheckAnswer, Heartbeat, JobResult, Lease, Location, Orders,
+    Requirements, Running, Verdict,
+};
+use nebula_proto::{
+    BlobId, BuildId, BuilderInfo, BuilderRef, JobId, LaneKind, Outcome, PluginEntry, PluginSet,
+};
+
+use crate::state::{result_key, Build, Report, State};
+
+/// How many machines each blob should be on.
+const REPLICAS: usize = 3;
+/// After losing this many machines, a job fails.
+const MAX_LOST: u32 = 3;
+/// The most blobs one agent may report.
+const MAX_AGENT_BLOBS: usize = 200_000;
+/// How often missing copies are looked for, and how long one is given before it
+/// is ordered again.
+const COPY_EVERY_MS: u64 = 500;
+const COPY_RETRY_MS: u64 = 10_000;
+/// The most copies ordered in one pass.
+const COPIES_PER_PASS: usize = 256;
+/// The most holders of a blob looked at when choosing where a job runs.
+const AFFINITY_SCAN: usize = 64;
+/// How long after a job is done its machine's last lines are still taken.
+const LAST_LINES_MS: u64 = 10_000;
+
+#[derive(Clone, Debug)]
+pub struct SchedConfig {
+    /// An agent not heard from for this long is lost.
+    pub lost_after_ms: u64,
+    /// How long a new leader waits for agents to report what they run before
+    /// it gives out jobs of builds an earlier leader accepted.
+    pub grace_ms: u64,
+    /// A machine with less free memory than this gets no new job.
+    pub memory_floor: u64,
+    /// A job whose blobs no agent holds fails after this long.
+    pub blob_wait_ms: u64,
+}
+
+impl Default for SchedConfig {
+    fn default() -> Self {
+        Self {
+            lost_after_ms: 5_000,
+            grace_ms: 3_000,
+            memory_floor: 1 << 30,
+            blob_wait_ms: 60_000,
+        }
+    }
+}
+
+type Key = (BuildId, JobId);
+
+struct Agent {
+    /// As registered, with `running` and `blobs` taken out.
+    info: AgentInfo,
+    blobs: HashSet<BlobId>,
+    free_memory: u64,
+    paused: bool,
+    ready_set: u64,
+    held_sets: Vec<u64>,
+    sync_error: Option<String>,
+    seen: u64,
+    /// The jobs leased to it.
+    leases: BTreeSet<Key>,
+    /// What its last heartbeat said it runs.
+    reported: Vec<Running>,
+    cancel: BTreeSet<Key>,
+    copy: Vec<(BlobId, Vec<String>)>,
+    /// Sets it has been told to sync or forget, so that only news hurries the
+    /// answer to a heartbeat.
+    told_sync: BTreeSet<u64>,
+    told_forget: BTreeSet<u64>,
+}
+
+struct Held {
+    agent: String,
+    running: Running,
+    memory: u64,
+    /// The agent has said it runs it.
+    confirmed: bool,
+    /// The agent gave its result, which is being agreed on.
+    finished: bool,
+    sent: Option<u64>,
+    /// When it was made or last reported.
+    heard: u64,
+}
+
+/// A job that took a lane.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Started {
+    pub build: BuildId,
+    pub job: JobId,
+    pub machine: String,
+    pub lane: LaneKind,
+    pub index: u32,
+}
+
+/// What one pass of the scheduler decided.
+#[derive(Debug, Default)]
+pub struct Tick {
+    pub started: Vec<Started>,
+    /// Results to agree on: cached jobs and jobs that cannot be run.
+    pub finish: Vec<Report>,
+    /// Agents that have new orders.
+    pub wake: BTreeSet<String>,
+}
+
+/// A free machine during one pass.
+struct Slot {
+    name: String,
+    cpu: Vec<u32>,
+    gpu: Vec<u32>,
+    memory: u64,
+}
+
+impl Slot {
+    /// A lane this machine could give `lane` work that needs `video` bytes.
+    fn lane(&self, agent: &Agent, lane: LaneKind, video: u64) -> Option<u32> {
+        match lane {
+            LaneKind::Cpu => self.cpu.last().copied(),
+            LaneKind::Gpu => self.gpu.iter().copied().find(|&i| {
+                agent
+                    .info
+                    .gpus
+                    .get(i as usize)
+                    .is_some_and(|g| g.video_memory_bytes >= video)
+            }),
+        }
+    }
+}
+
+/// Whether the machine has what the job needs, whatever it is doing now.
+fn meets(info: &AgentInfo, lane: LaneKind, needs: &Requirements) -> bool {
+    has(info, needs)
+        && match lane {
+            LaneKind::Cpu => info.cpu_lanes > 0,
+            LaneKind::Gpu => info
+                .gpus
+                .iter()
+                .any(|g| g.video_memory_bytes >= needs.video_memory_bytes),
+        }
+}
+
+/// Whether the machine meets the requirements, on any lane.
+fn has(info: &AgentInfo, needs: &Requirements) -> bool {
+    let video = needs.video_memory_bytes;
+    needs.os.as_ref().is_none_or(|os| *os == info.os)
+        && needs.arch.as_ref().is_none_or(|a| *a == info.arch)
+        && needs
+            .toolchain
+            .as_ref()
+            .is_none_or(|t| info.toolchains.contains(t))
+        && info.memory_bytes >= needs.memory_bytes
+        && (video == 0 || info.gpus.iter().any(|g| g.video_memory_bytes >= video))
+}
+
+/// Whether this machine's builder host can load `plugin`.
+fn can_load(info: &AgentInfo, plugin: &PluginEntry) -> bool {
+    if plugin.files.is_empty() {
+        return true;
+    }
+    info.host_version.as_ref() == Some(&plugin.host_version)
+        && plugin.files.iter().any(|file| {
+            file.platform
+                .split_once('-')
+                .is_some_and(|(os, arch)| os == info.os && arch == info.arch)
+        })
+}
+
+fn offering<'a>(plugins: &'a [PluginEntry], builder: &BuilderRef) -> Option<&'a PluginEntry> {
+    plugins
+        .iter()
+        .find(|p| p.builders.iter().any(|b| b.builder == *builder))
+}
+
+/// Whether the machine can run `builder` of set `set` now.
+fn ready(agent: &Agent, state: &State, set: u64, builder: &BuilderRef) -> bool {
+    agent.info.builtin.contains(builder)
+        || ((agent.ready_set == set || agent.held_sets.contains(&set))
+            && offering(state.plugins(set), builder).is_some_and(|p| can_load(&agent.info, p)))
+}
+
+/// Mix a machine's name and a blob into a score, the same on every coordinator.
+fn score(name: &str, blob: BlobId) -> u64 {
+    let mut hash = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    });
+    let mut part = [0; 8];
+    part.copy_from_slice(&blob.0[..8]);
+    hash ^= u64::from_le_bytes(part);
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ (hash >> 31)
+}
+
+/// One kind of job to place: what it needs and who could take it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Class {
+    lane: LaneKind,
+    set: u64,
+    builder: BuilderRef,
+    os: Option<String>,
+    arch: Option<String>,
+    toolchain: Option<String>,
+    memory: u64,
+    video: u64,
+}
+
+/// A piece of work to answer [`Scheduler::check`] about.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Need {
+    pub builder: Option<BuilderRef>,
+    /// `None` when the lane is the builder's.
+    pub lane: Option<LaneKind>,
+    pub requirements: Requirements,
+}
+
+pub struct Scheduler {
+    term: u64,
+    since: u64,
+    config: SchedConfig,
+    agents: BTreeMap<String, Agent>,
+    leases: BTreeMap<Key, Held>,
+    /// The machine that ran each job done a short time ago, and when it was.
+    ran: HashMap<Key, (String, u64)>,
+    holders: HashMap<BlobId, BTreeSet<String>>,
+    lost: HashMap<Key, u32>,
+    /// Jobs whose result this scheduler gave out to be agreed on.
+    proposed: HashSet<Key>,
+    /// Jobs already looked up in the cache.
+    looked: HashSet<Key>,
+    missing: HashMap<Key, u64>,
+    chains: HashMap<BuildId, Vec<u64>>,
+    copied: HashMap<(BlobId, String), u64>,
+    next_copy: u64,
+}
+
+impl Scheduler {
+    /// The scheduler of a leader that took over at `now`.
+    pub fn new(term: u64, now: u64, config: SchedConfig) -> Self {
+        Self {
+            term,
+            since: now,
+            config,
+            agents: BTreeMap::new(),
+            leases: BTreeMap::new(),
+            ran: HashMap::new(),
+            holders: HashMap::new(),
+            lost: HashMap::new(),
+            proposed: HashSet::new(),
+            looked: HashSet::new(),
+            missing: HashMap::new(),
+            chains: HashMap::new(),
+            copied: HashMap::new(),
+            next_copy: now,
+        }
+    }
+
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+
+    /// Whether agents may still be on their way to this leader.
+    pub fn in_grace(&self, now: u64) -> bool {
+        now < self.since + self.config.grace_ms
+    }
+
+    /// The machine a job runs on.
+    pub fn runner(&self, build: BuildId, job: JobId) -> Option<&str> {
+        self.leases.get(&(build, job)).map(|l| l.agent.as_str())
+    }
+
+    fn hold(&mut self, name: &str, blob: BlobId) {
+        let Some(agent) = self.agents.get_mut(name) else {
+            return;
+        };
+        if agent.blobs.len() < MAX_AGENT_BLOBS && agent.blobs.insert(blob) {
+            self.holders
+                .entry(blob)
+                .or_default()
+                .insert(name.to_string());
+        }
+    }
+
+    fn let_go(&mut self, name: &str, blob: BlobId) {
+        if let Some(holders) = self.holders.get_mut(&blob) {
+            holders.remove(name);
+            if holders.is_empty() {
+                self.holders.remove(&blob);
+            }
+        }
+    }
+
+    pub fn register(&mut self, now: u64, mut info: AgentInfo, state: &State) {
+        let name = info.name.clone();
+        let running = std::mem::take(&mut info.running);
+        let blobs = std::mem::take(&mut info.blobs);
+        // An agent that registers again may have restarted: what it was seen to
+        // run and no longer does is lost. What it never confirmed is sent again.
+        if let Some(old) = self.agents.get_mut(&name) {
+            let gone: Vec<Key> = old
+                .leases
+                .iter()
+                .filter(|key| !running.iter().any(|r| (r.build, r.job) == **key))
+                .copied()
+                .collect();
+            for key in gone {
+                match self.leases.get_mut(&key) {
+                    Some(held) if held.confirmed && !held.finished => self.requeue(key),
+                    Some(held) => held.sent = None,
+                    None => {}
+                }
+            }
+        }
+        let leases = match self.agents.remove(&name) {
+            Some(old) => {
+                for blob in &old.blobs {
+                    self.let_go(&name, *blob);
+                }
+                old.leases
+            }
+            None => BTreeSet::new(),
+        };
+        self.agents.insert(
+            name.clone(),
+            Agent {
+                free_memory: info.memory_bytes,
+                paused: false,
+                ready_set: info.ready_set,
+                held_sets: Vec::new(),
+                sync_error: None,
+                seen: now,
+                leases,
+                reported: Vec::new(),
+                cancel: BTreeSet::new(),
+                copy: Vec::new(),
+                told_sync: BTreeSet::new(),
+                told_forget: BTreeSet::new(),
+                blobs: HashSet::new(),
+                info,
+            },
+        );
+        for blob in blobs {
+            self.hold(&name, blob);
+        }
+        self.take_running(now, &name, running, state);
+    }
+
+    /// Take in a heartbeat. False when the agent must register again.
+    pub fn heartbeat(&mut self, now: u64, beat: &Heartbeat, state: &State) -> bool {
+        let Some(agent) = self.agents.get_mut(&beat.name) else {
+            return false;
+        };
+        agent.seen = now;
+        agent.free_memory = beat.free_memory_bytes;
+        agent.paused = beat.paused;
+        agent.ready_set = beat.ready_set;
+        agent.held_sets.clone_from(&beat.held_sets);
+        agent.sync_error.clone_from(&beat.sync_error);
+        let dropped: Vec<BlobId> = beat
+            .dropped_blobs
+            .iter()
+            .copied()
+            .filter(|blob| agent.blobs.remove(blob))
+            .collect();
+        for blob in dropped {
+            self.let_go(&beat.name, blob);
+        }
+        for &blob in &beat.added_blobs {
+            self.hold(&beat.name, blob);
+        }
+        self.take_running(now, &beat.name, beat.running.clone(), state);
+        true
+    }
+
+    fn take_running(&mut self, now: u64, name: &str, running: Vec<Running>, state: &State) {
+        let Some(agent) = self.agents.get_mut(name) else {
+            return;
+        };
+        for r in &running {
+            let key = (r.build, r.job);
+            let open = state
+                .builds
+                .get(&r.build)
+                .filter(|b| matches!(b.jobs.get(r.job.0 as usize), Some(None)))
+                .and_then(|b| b.work.as_ref());
+            let Some(work) = open else {
+                agent.cancel.insert(key);
+                continue;
+            };
+            match self.leases.get_mut(&key) {
+                Some(held) if held.agent == name => {
+                    held.confirmed = true;
+                    held.heard = now;
+                }
+                // It was given to another machine since.
+                Some(_) => {
+                    agent.cancel.insert(key);
+                }
+                // A job an earlier leader gave out goes on.
+                None => {
+                    agent.cancel.remove(&key);
+                    agent.leases.insert(key);
+                    let needs = work.requirements.get(r.job.0 as usize);
+                    self.leases.insert(
+                        key,
+                        Held {
+                            agent: name.to_string(),
+                            running: *r,
+                            memory: needs.map_or(0, |n| n.memory_bytes),
+                            confirmed: true,
+                            finished: false,
+                            sent: Some(now),
+                            heard: now,
+                        },
+                    );
+                }
+            }
+        }
+        agent.reported = running;
+    }
+
+    /// Take a result from an agent: what to agree on, if anything.
+    pub fn result(&mut self, result: &JobResult) -> Option<Report> {
+        let key = (result.running.build, result.running.job);
+        if let Some(agent) = self.agents.get_mut(&result.name) {
+            agent.reported.retain(|r| (r.build, r.job) != key);
+        }
+        if let Some(output) = result.output {
+            self.hold(&result.name, output);
+        }
+        match self.leases.get_mut(&key) {
+            Some(held) if held.agent == result.name => held.finished = true,
+            // A late failure from a machine the job was taken from says nothing
+            // about the machine that has it now.
+            Some(_) if !result.outcome.is_success() => return None,
+            Some(held) => held.finished = true,
+            // This leader gave it out and took it back, so it may only be
+            // saying that it was told to stop.
+            None if result.running.term == self.term && !result.outcome.is_success() => {
+                return None
+            }
+            None => {
+                self.proposed.insert(key);
+            }
+        }
+        Some(Report {
+            build: key.0,
+            job: key.1,
+            outcome: result.outcome.clone(),
+            output: result.output,
+        })
+    }
+
+    /// The results given out could not be agreed on.
+    pub fn reopen(&mut self, reports: &[Report]) {
+        for report in reports {
+            let key = (report.build, report.job);
+            self.proposed.remove(&key);
+            self.looked.remove(&key);
+            if self.leases.get(&key).is_some_and(|held| held.finished) {
+                self.drop_lease(key);
+            }
+        }
+    }
+
+    /// Whether the events an agent sends for this job count: it holds the job,
+    /// or did until a moment ago and may still be sending its last lines.
+    pub fn speaks_for(&self, name: &str, build: BuildId, job: JobId) -> bool {
+        self.runner(build, job).map_or_else(
+            || {
+                self.ran
+                    .get(&(build, job))
+                    .is_some_and(|(ran, _)| ran == name)
+            },
+            |runner| runner == name,
+        )
+    }
+
+    fn drop_lease(&mut self, key: Key) -> Option<Held> {
+        let held = self.leases.remove(&key)?;
+        if let Some(agent) = self.agents.get_mut(&held.agent) {
+            agent.leases.remove(&key);
+        }
+        Some(held)
+    }
+
+    /// Take back a lease whose machine is gone or silent about it.
+    fn requeue(&mut self, key: Key) {
+        if let Some(held) = self.drop_lease(key) {
+            if let Some(agent) = self.agents.get_mut(&held.agent) {
+                agent.cancel.insert(key);
+            }
+            *self.lost.entry(key).or_default() += 1;
+        }
+    }
+
+    fn expire(&mut self, now: u64) {
+        let limit = self.config.lost_after_ms;
+        let gone: Vec<String> = self
+            .agents
+            .iter()
+            .filter(|(_, a)| now.saturating_sub(a.seen) > limit)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in gone {
+            let Some(agent) = self.agents.get(&name) else {
+                continue;
+            };
+            for key in agent.leases.iter().copied().collect::<Vec<_>>() {
+                match self.leases.get(&key) {
+                    Some(held) if held.finished => {}
+                    _ => self.requeue(key),
+                }
+            }
+            if let Some(agent) = self.agents.remove(&name) {
+                for blob in agent.blobs {
+                    self.let_go(&name, blob);
+                }
+            }
+            self.copied.retain(|(_, to), _| *to != name);
+        }
+        // An agent that is there but does not run what it was given.
+        let silent: Vec<Key> = self
+            .leases
+            .iter()
+            .filter(|(_, held)| {
+                let patience = if held.confirmed { limit } else { 2 * limit };
+                !held.finished && now.saturating_sub(held.heard) > patience
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in silent {
+            self.requeue(key);
+        }
+    }
+
+    /// Let go of the leases of jobs that are done, and of what is remembered
+    /// about builds that are gone.
+    fn settle(&mut self, now: u64, state: &State) {
+        let open = |key: &Key| {
+            state.builds.get(&key.0).is_some_and(|b| {
+                b.finished.is_none() && matches!(b.jobs.get(key.1 .0 as usize), Some(None))
+            })
+        };
+        let done: Vec<Key> = self.leases.keys().filter(|k| !open(k)).copied().collect();
+        for key in done {
+            let Some(held) = self.drop_lease(key) else {
+                continue;
+            };
+            if held.finished {
+                self.ran.insert(key, (held.agent, now));
+                continue;
+            }
+            if let Some(agent) = self.agents.get_mut(&held.agent) {
+                // Cancelled, failed as unsafe, or another machine was first.
+                agent.cancel.insert(key);
+            }
+        }
+        self.ran
+            .retain(|_, (_, at)| now.saturating_sub(*at) < LAST_LINES_MS);
+        self.proposed.retain(&open);
+        self.looked.retain(&open);
+        self.lost.retain(|k, _| open(k));
+        self.missing.retain(|k, _| open(k));
+        self.chains
+            .retain(|id, _| state.builds.get(id).is_some_and(|b| b.finished.is_none()));
+    }
+
+    /// Give out what can be given out.
+    pub fn tick(&mut self, now: u64, state: &State) -> Tick {
+        let mut tick = Tick::default();
+        self.expire(now);
+        self.settle(now, state);
+        self.assign(now, state, &mut tick);
+        if now >= self.next_copy && !self.in_grace(now) {
+            self.next_copy = now + COPY_EVERY_MS;
+            self.order_copies(now, state);
+        }
+        for (name, agent) in &self.agents {
+            if !agent.cancel.is_empty() || !agent.copy.is_empty() || self.has_set_news(agent, state)
+            {
+                tick.wake.insert(name.clone());
+            }
+        }
+        tick.wake
+            .extend(tick.started.iter().map(|s| s.machine.clone()));
+        tick
+    }
+
+    fn ready_jobs<'s>(&mut self, state: &'s State) -> Vec<(Key, &'s Build)> {
+        let mut jobs = Vec::new();
+        for (&id, build) in state.open_builds() {
+            let Some(work) = &build.work else { continue };
+            let chain = self
+                .chains
+                .entry(id)
+                .or_insert_with(|| work.graph.remaining_chain_ms());
+            for (i, spec) in work.graph.jobs().iter().enumerate() {
+                let key = (id, JobId(i as u32));
+                if build.jobs[i].is_none()
+                    && spec.needs.iter().all(|n| {
+                        build.jobs[n.0 as usize]
+                            .as_ref()
+                            .is_some_and(|d| d.outcome.is_success())
+                    })
+                    && !self.leases.contains_key(&key)
+                    && !self.proposed.contains(&key)
+                {
+                    jobs.push(((Reverse(chain[i]), build.order, i), key, build));
+                }
+            }
+        }
+        jobs.sort_unstable_by_key(|j| j.0);
+        jobs.into_iter()
+            .map(|(_, key, build)| (key, build))
+            .collect()
+    }
+
+    /// The machines that could take new work now.
+    fn slots(&self) -> Vec<Slot> {
+        self.agents
+            .iter()
+            .filter(|(_, a)| !a.paused && a.free_memory >= self.config.memory_floor)
+            .filter_map(|(name, agent)| {
+                let mut cpu: Vec<bool> = vec![true; agent.info.cpu_lanes.min(4096) as usize];
+                let mut gpu: Vec<bool> = vec![true; agent.info.gpus.len()];
+                let mut memory = agent.info.memory_bytes;
+                let mut take = |lane, index: u32| {
+                    let lanes = match lane {
+                        LaneKind::Cpu => &mut cpu,
+                        LaneKind::Gpu => &mut gpu,
+                    };
+                    if let Some(free) = lanes.get_mut(index as usize) {
+                        *free = false;
+                    }
+                };
+                let leased = agent.leases.iter().filter_map(|k| self.leases.get(k));
+                for held in leased.filter(|held| !held.finished) {
+                    take(held.running.lane, held.running.index);
+                    memory = memory.saturating_sub(held.memory);
+                }
+                for r in &agent.reported {
+                    take(r.lane, r.index);
+                }
+                let free = |lanes: Vec<bool>| -> Vec<u32> {
+                    (0..lanes.len() as u32)
+                        .rev()
+                        .filter(|&i| lanes[i as usize])
+                        .collect()
+                };
+                let (cpu, gpu) = (free(cpu), free(gpu));
+                (!cpu.is_empty() || !gpu.is_empty()).then(|| Slot {
+                    name: name.clone(),
+                    cpu,
+                    gpu,
+                    memory,
+                })
+            })
+            .collect()
+    }
+
+    fn assign(&mut self, now: u64, state: &State, tick: &mut Tick) {
+        let jobs = self.ready_jobs(state);
+        if jobs.is_empty() {
+            return;
+        }
+        let mut slots = self.slots();
+        let by_name: HashMap<String, usize> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.name.clone(), i))
+            .collect();
+        let mut classes: HashMap<Class, VecDeque<usize>> = HashMap::new();
+        let grace = self.in_grace(now);
+        let none = Requirements::default();
+        for (key, build) in jobs {
+            let Some(work) = &build.work else { continue };
+            let job = key.1 .0 as usize;
+            let spec = &work.graph.jobs()[job];
+            let needs = work.requirements.get(job).unwrap_or(&none);
+            let builder = work.builder(job);
+            let input = work.inputs[job];
+            let needed = build.needed(job);
+            if self.looked.insert(key) {
+                let cached = state
+                    .results
+                    .get(&result_key(&builder, input, &needed))
+                    .filter(|c| self.holders.contains_key(&c.output));
+                if let Some(cached) = cached {
+                    self.proposed.insert(key);
+                    tick.finish.push(Report {
+                        build: key.0,
+                        job: key.1,
+                        outcome: Outcome::Cached,
+                        output: Some(cached.output),
+                    });
+                    continue;
+                }
+            }
+            // A job an earlier leader gave out may be running unreported.
+            if grace && build.term != self.term {
+                continue;
+            }
+            if self.lost.get(&key).is_some_and(|&n| n >= MAX_LOST) {
+                self.fail(key, format!("lost its machine {MAX_LOST} times"), tick);
+                continue;
+            }
+            let blobs = std::iter::once(input).chain(needed.iter().copied());
+            if let Some(gone) = blobs.clone().find(|b| !self.holders.contains_key(b)) {
+                if !self.agents.is_empty() {
+                    let since = *self.missing.entry(key).or_insert(now);
+                    if now.saturating_sub(since) > self.config.blob_wait_ms {
+                        self.fail(key, format!("no agent holds blob {gone}"), tick);
+                    }
+                }
+                continue;
+            }
+            self.missing.remove(&key);
+            let class = Class {
+                lane: spec.lane,
+                set: build.set,
+                builder,
+                os: needs.os.clone(),
+                arch: needs.arch.clone(),
+                toolchain: needs.toolchain.clone(),
+                memory: needs.memory_bytes,
+                video: needs.video_memory_bytes,
+            };
+            let agents = &self.agents;
+            let candidates = classes.entry(class).or_insert_with_key(|class| {
+                (0..slots.len())
+                    .filter(|&i| {
+                        agents.get(&slots[i].name).is_some_and(|a| {
+                            meets(&a.info, class.lane, needs)
+                                && ready(a, state, class.set, &class.builder)
+                        })
+                    })
+                    .collect()
+            });
+            if candidates.is_empty() {
+                continue;
+            }
+            let fits = |i: usize, slots: &[Slot]| -> Option<u32> {
+                let slot = &slots[i];
+                let agent = agents.get(&slot.name)?;
+                if slot.memory < needs.memory_bytes {
+                    return None;
+                }
+                slot.lane(agent, spec.lane, needs.video_memory_bytes)
+            };
+            // The machine that holds most of what the job reads.
+            let mut held: BTreeMap<usize, u32> = BTreeMap::new();
+            for blob in blobs {
+                for name in self
+                    .holders
+                    .get(&blob)
+                    .into_iter()
+                    .flatten()
+                    .take(AFFINITY_SCAN)
+                {
+                    if let Some(&i) = by_name.get(name) {
+                        *held.entry(i).or_default() += 1;
+                    }
+                }
+            }
+            let mut best = held
+                .iter()
+                .filter(|&(&i, _)| {
+                    fits(i, &slots).is_some()
+                        && agents.get(&slots[i].name).is_some_and(|a| {
+                            meets(&a.info, spec.lane, needs)
+                                && ready(a, state, build.set, &work.builder(job))
+                        })
+                })
+                .max_by_key(|&(&i, &count)| (count, slots[i].cpu.len(), Reverse(i)))
+                .map(|(&i, _)| i)
+                .and_then(|i| Some((i, fits(i, &slots)?)));
+            // Otherwise the next in turn, so that work spreads.
+            while best.is_none() {
+                let Some(i) = candidates.pop_front() else {
+                    break;
+                };
+                if let Some(index) = fits(i, &slots) {
+                    best = Some((i, index));
+                    candidates.push_back(i);
+                }
+            }
+            let Some((i, index)) = best else { continue };
+            let slot = &mut slots[i];
+            match spec.lane {
+                LaneKind::Cpu => slot.cpu.retain(|&l| l != index),
+                LaneKind::Gpu => slot.gpu.retain(|&l| l != index),
+            }
+            slot.memory -= needs.memory_bytes;
+            let name = slot.name.clone();
+            if let Some(agent) = self.agents.get_mut(&name) {
+                agent.leases.insert(key);
+                agent.cancel.remove(&key);
+            }
+            let running = Running {
+                build: key.0,
+                job: key.1,
+                term: self.term,
+                lane: spec.lane,
+                index,
+            };
+            self.leases.insert(
+                key,
+                Held {
+                    agent: name.clone(),
+                    running,
+                    memory: needs.memory_bytes,
+                    confirmed: false,
+                    finished: false,
+                    sent: None,
+                    heard: now,
+                },
+            );
+            tick.started.push(Started {
+                build: key.0,
+                job: key.1,
+                machine: name,
+                lane: spec.lane,
+                index,
+            });
+        }
+    }
+
+    fn fail(&mut self, key: Key, why: String, tick: &mut Tick) {
+        self.proposed.insert(key);
+        tick.finish.push(Report {
+            build: key.0,
+            job: key.1,
+            outcome: Outcome::Failed(why),
+            output: None,
+        });
+    }
+
+    /// The `count` machines `blob` belongs on, best first, leaving out those
+    /// `skip` names.
+    fn placed(&self, blob: BlobId, count: usize, skip: impl Fn(&str) -> bool) -> Vec<&str> {
+        let mut best: Vec<(u64, &str)> = Vec::with_capacity(count + 1);
+        for name in self.agents.keys().filter(|n| !skip(n)) {
+            let entry = (score(name, blob), name.as_str());
+            let at = best.partition_point(|b| *b > entry);
+            if at < count {
+                best.insert(at, entry);
+                best.truncate(count);
+            }
+        }
+        best.into_iter().map(|(_, name)| name).collect()
+    }
+
+    fn addresses<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        names
+            .into_iter()
+            .filter_map(|n| Some(self.agents.get(n)?.info.blob_addr.clone()))
+            .collect()
+    }
+
+    fn sources(&self, blob: BlobId) -> Vec<String> {
+        let holders = self.holders.get(&blob).into_iter().flatten();
+        self.addresses(holders.take(8).map(String::as_str))
+    }
+
+    pub fn locate(&self, blobs: &[BlobId]) -> Vec<Location> {
+        blobs
+            .iter()
+            .map(|&blob| Location {
+                blob,
+                holders: self.sources(blob),
+                belongs: self.addresses(self.placed(blob, REPLICAS, |_| false)),
+            })
+            .collect()
+    }
+
+    /// Order copies of what is needed and on too few machines.
+    fn order_copies(&mut self, now: u64, state: &State) {
+        self.copied
+            .retain(|_, at| now.saturating_sub(*at) < COPY_RETRY_MS);
+        let mut needed = BTreeSet::new();
+        for (_, build) in state.open_builds() {
+            let Some(work) = &build.work else { continue };
+            for (input, done) in work.inputs.iter().zip(&build.jobs) {
+                match done {
+                    None => needed.insert(*input),
+                    Some(done) => done.output.is_some_and(|o| needed.insert(o)),
+                };
+            }
+        }
+        needed.extend(state.results.values().map(|c| c.output));
+        for set in state.retained_sets() {
+            let files = state.plugins(set).iter().flat_map(|p| &p.files);
+            needed.extend(files.map(|f| f.blob));
+        }
+        let mut orders = Vec::new();
+        for blob in needed {
+            if orders.len() >= COPIES_PER_PASS {
+                break;
+            }
+            let Some(holders) = self.holders.get(&blob) else {
+                continue;
+            };
+            let on_the_way = self.copied.keys().filter(|(b, _)| *b == blob).count();
+            let have = holders.len() + on_the_way;
+            if have >= REPLICAS {
+                continue;
+            }
+            let targets = self.placed(blob, REPLICAS - have, |name| {
+                holders.contains(name) || self.copied.contains_key(&(blob, name.to_string()))
+            });
+            for to in targets {
+                orders.push((to.to_string(), blob, self.sources(blob)));
+            }
+        }
+        for (to, blob, sources) in orders {
+            self.copied.insert((blob, to.clone()), now);
+            if let Some(agent) = self.agents.get_mut(&to) {
+                agent.copy.push((blob, sources));
+            }
+        }
+    }
+
+    /// The sets the agent should sync and those it should forget.
+    fn set_orders(agent: &Agent, state: &State) -> (Vec<u64>, Vec<u64>) {
+        let retained = state.retained_sets();
+        let sync = retained
+            .iter()
+            .copied()
+            .filter(|&set| {
+                // Set 0 is nothing to sync.
+                set != 0
+                    && agent.ready_set != set
+                    && (set == state.current || !agent.held_sets.contains(&set))
+            })
+            .collect();
+        let forget = agent
+            .held_sets
+            .iter()
+            .copied()
+            .filter(|set| !retained.contains(set))
+            .collect();
+        (sync, forget)
+    }
+
+    fn has_set_news(&self, agent: &Agent, state: &State) -> bool {
+        let (sync, forget) = Self::set_orders(agent, state);
+        sync.iter().any(|s| !agent.told_sync.contains(s))
+            || forget.iter().any(|s| !agent.told_forget.contains(s))
+    }
+
+    fn unsent(&self, held: &Held, now: u64) -> bool {
+        let again = self.config.lost_after_ms / 2;
+        !held.confirmed
+            && !held.finished
+            && held.sent.is_none_or(|at| now.saturating_sub(at) >= again)
+    }
+
+    /// Whether a heartbeat from `name` should be answered at once.
+    pub fn has_news(&self, name: &str, now: u64, state: &State) -> bool {
+        let Some(agent) = self.agents.get(name) else {
+            return true;
+        };
+        !agent.cancel.is_empty()
+            || !agent.copy.is_empty()
+            || agent
+                .leases
+                .iter()
+                .any(|k| self.leases.get(k).is_some_and(|h| self.unsent(h, now)))
+            || self.has_set_news(agent, state)
+    }
+
+    /// The orders for `name`, which are then counted as sent.
+    pub fn orders(&mut self, name: &str, now: u64, state: &State) -> Orders {
+        let mut orders = Orders {
+            term: self.term,
+            current_set: state.current,
+            ..Orders::default()
+        };
+        let Some(agent) = self.agents.get(name) else {
+            return orders;
+        };
+        let keys: Vec<Key> = agent.leases.iter().copied().collect();
+        for key in keys {
+            let Some(held) = self.leases.get(&key) else {
+                continue;
+            };
+            if !self.unsent(held, now) {
+                continue;
+            }
+            let running = held.running;
+            let Some(build) = state.builds.get(&key.0) else {
+                continue;
+            };
+            let Some(work) = &build.work else { continue };
+            let job = key.1 .0 as usize;
+            let input = work.inputs[job];
+            let needed = build.needed(job);
+            let sources = std::iter::once(input)
+                .chain(needed.iter().copied())
+                .map(|blob| (blob, self.sources(blob)))
+                .collect();
+            orders.start.push(Lease {
+                running,
+                set: build.set,
+                builder: work.builder(job),
+                input,
+                needed,
+                sources,
+            });
+            if let Some(held) = self.leases.get_mut(&key) {
+                held.sent = Some(now);
+            }
+        }
+        if let Some(agent) = self.agents.get_mut(name) {
+            let (sync, forget) = Self::set_orders(agent, state);
+            orders.cancel = std::mem::take(&mut agent.cancel).into_iter().collect();
+            orders.copy = std::mem::take(&mut agent.copy);
+            agent.told_sync = sync.iter().copied().collect();
+            agent.told_forget = forget.iter().copied().collect();
+            orders.sync = sync.iter().map(|&s| state.set_info(s)).collect();
+            orders.forget_sets = forget;
+        }
+        orders
+    }
+
+    pub fn agent_status(&self) -> Vec<AgentStatus> {
+        self.agents
+            .values()
+            .map(|a| AgentStatus {
+                name: a.info.name.clone(),
+                os: a.info.os.clone(),
+                arch: a.info.arch.clone(),
+                cpu_lanes: a.info.cpu_lanes,
+                gpus: a.info.gpus.clone(),
+                memory_bytes: a.info.memory_bytes,
+                free_memory_bytes: a.free_memory,
+                running: a.leases.len() as u32,
+                ready_set: a.ready_set,
+                sync_error: a.sync_error.clone(),
+                paused: a.paused,
+                alive: true,
+            })
+            .collect()
+    }
+
+    /// Whether the cluster can do all of `needs` with the current plugin set.
+    pub fn check(&self, state: &State, needs: &[Need]) -> CheckAnswer {
+        let plugins = state.plugins(state.current);
+        let mut offered = state.set_info(state.current).builders();
+        let builtin: BTreeSet<&BuilderRef> =
+            self.agents.values().flat_map(|a| &a.info.builtin).collect();
+        offered
+            .builders
+            .extend(builtin.into_iter().map(|b| BuilderInfo {
+                builder: b.clone(),
+                plugin: "engine".into(),
+                lane: LaneKind::Cpu,
+            }));
+        let offered = PluginSet {
+            number: state.current,
+            builders: offered.builders,
+        };
+        let mismatches = offered.check(needs.iter().filter_map(|n| n.builder.as_ref()));
+        let mut missing: Vec<String> = mismatches
+            .iter()
+            .map(|m| {
+                let id = match m {
+                    nebula_proto::Mismatch::Missing(b) => &b.id,
+                    nebula_proto::Mismatch::Version { needed, .. } => &needed.id,
+                };
+                let plugin = plugins
+                    .iter()
+                    .find(|p| p.builders.iter().any(|b| b.builder.id == *id))
+                    .map(|p| format!(" (plugin {} {})", p.id, p.version))
+                    .unwrap_or_default();
+                format!("{m}{plugin}, plugin set {}", state.current)
+            })
+            .collect();
+        let mut few = Vec::new();
+        for need in needs {
+            if need
+                .builder
+                .as_ref()
+                .is_some_and(|b| !offered.check([b]).is_empty())
+            {
+                continue;
+            }
+            match self.capable(plugins, need) {
+                Err(why) => missing.push(why),
+                Ok(count @ 1..=2) => {
+                    let what = need.builder.as_ref().map_or("a job".to_string(), |b| {
+                        format!("builder \"{}\" version {}", b.id, b.version)
+                    });
+                    few.push(format!("only {count} agent(s) can take {what}"));
+                }
+                Ok(_) => {}
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        few.sort();
+        few.dedup();
+        let verdict = if !missing.is_empty() {
+            Verdict::WillNot(missing)
+        } else if !few.is_empty() {
+            Verdict::Slowly(few)
+        } else {
+            Verdict::WillRun
+        };
+        CheckAnswer {
+            set: state.current,
+            verdict,
+            mismatches,
+        }
+    }
+
+    /// How many agents could take `need`, or what none of them has.
+    fn capable(&self, plugins: &[PluginEntry], need: &Need) -> Result<usize, String> {
+        let mut left: Vec<&AgentInfo> = self.agents.values().map(|a| &a.info).collect();
+        if left.is_empty() {
+            return Err("no agent is connected".into());
+        }
+        let mut lane = need.lane;
+        let mut what = "a job".to_string();
+        if let Some(builder) = &need.builder {
+            what = format!("builder \"{}\" version {}", builder.id, builder.version);
+            let plugin = offering(plugins, builder);
+            left.retain(|a| a.builtin.contains(builder) || plugin.is_some_and(|p| can_load(a, p)));
+            if left.is_empty() {
+                let (id, version, host) =
+                    plugin.map_or(("engine", "", ""), |p| (&p.id, &p.version, &p.host_version));
+                return Err(format!(
+                    "no agent can load plugin {id} {version} (host {host}, for its platform), which offers {what}"
+                ));
+            }
+            if let Some(info) =
+                plugin.and_then(|p| p.builders.iter().find(|b| b.builder == *builder))
+            {
+                lane = lane.or(Some(info.lane));
+            }
+        }
+        let needs = &need.requirements;
+        let lane = lane.unwrap_or(LaneKind::Cpu);
+        // Add one requirement at a time, to name the one nobody meets.
+        let mut so_far = Requirements::default();
+        type Step = (
+            fn(&mut Requirements, &Requirements),
+            fn(&Requirements) -> String,
+        );
+        let steps: [Step; 5] = [
+            (
+                |s, n| s.os.clone_from(&n.os),
+                |n| format!("os {}", n.os.as_deref().unwrap_or("any")),
+            ),
+            (
+                |s, n| s.arch.clone_from(&n.arch),
+                |n| format!("arch {}", n.arch.as_deref().unwrap_or("any")),
+            ),
+            (
+                |s, n| s.toolchain.clone_from(&n.toolchain),
+                |n| format!("toolchain {}", n.toolchain.as_deref().unwrap_or("any")),
+            ),
+            (
+                |s, n| s.memory_bytes = n.memory_bytes,
+                |n| format!("{} MiB of memory", n.memory_bytes >> 20),
+            ),
+            (
+                |s, n| s.video_memory_bytes = n.video_memory_bytes,
+                |n| {
+                    format!(
+                        "a GPU with {} MiB of video memory",
+                        n.video_memory_bytes >> 20
+                    )
+                },
+            ),
+        ];
+        for (add, name) in steps {
+            add(&mut so_far, needs);
+            let last = left.len();
+            left.retain(|a| has(a, &so_far));
+            if left.is_empty() && last > 0 {
+                return Err(format!("no agent that can run {what} has {}", name(needs)));
+            }
+        }
+        left.retain(|a| meets(a, lane, needs));
+        if left.is_empty() {
+            return Err(format!(
+                "no agent that can run {what} has a {} lane for it",
+                lane.label()
+            ));
+        }
+        Ok(left.len())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -15,4 +15,4 @@ pub mod sign;
 pub use conn::{Conn, Error};
 pub use keys::{Key, Keys};
 pub use pool::Cluster;
-pub use server::{Handler, serve};
+pub use server::{serve, Handler};

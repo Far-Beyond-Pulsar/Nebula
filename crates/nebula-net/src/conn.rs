@@ -1,8 +1,8 @@
 use std::time::Duration;
 
-use nebula_proto::wire::{PROTOCOL, Role};
-use serde::Serialize;
+use nebula_proto::wire::{Role, PROTOCOL};
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -54,7 +54,9 @@ fn role_byte(role: Role) -> u8 {
 }
 
 fn builder<'a>(key: &'a Key, prologue: &'a [u8]) -> Result<snow::Builder<'a>, Error> {
-    let params = NOISE.parse().map_err(|_| Error::Handshake("parameters".into()))?;
+    let params = NOISE
+        .parse()
+        .map_err(|_| Error::Handshake("parameters".into()))?;
     Ok(snow::Builder::new(params)
         .psk(0, &key.0)?
         .prologue(prologue)?)

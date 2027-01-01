@@ -1,0 +1,14 @@
+# A Garnet image built from Microsoft's NuGet package, for where
+# ghcr.io/microsoft/garnet cannot be pulled. build-image.sh builds it.
+FROM ubuntu:24.04
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends dotnet-runtime-10.0 libaio1t64 unzip \
+ && rm -rf /var/lib/apt/lists/*
+COPY garnet-server.nupkg /tmp/garnet.zip
+RUN unzip -q /tmp/garnet.zip 'tools/net10.0/any/*' -d /tmp/garnet \
+ && mv /tmp/garnet/tools/net10.0/any /app \
+ && rm -rf /tmp/garnet /tmp/garnet.zip
+WORKDIR /app
+# The official image starts GarnetServer too, so compose.yaml's arguments mean
+# the same to both.
+ENTRYPOINT ["dotnet", "/app/GarnetServer.dll"]

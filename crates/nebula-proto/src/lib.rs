@@ -24,4 +24,4 @@ pub use builder::{BuilderInfo, BuilderRef, Mismatch, PluginSet};
 pub use event::{Event, EventKind, Outcome, Step};
 pub use graph::{Graph, GraphError};
 pub use job::{BuildId, JobId, JobSpec, LaneKind, MachineId};
-pub use plugin::{PluginEntry, PluginFile, Settings, SetInfo, signed_message};
+pub use plugin::{signed_message, PluginEntry, PluginFile, SetInfo, Settings};

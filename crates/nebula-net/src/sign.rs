@@ -2,7 +2,7 @@
 //! hold the public half in their own configuration.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
-use nebula_proto::{PluginEntry, signed_message};
+use nebula_proto::{signed_message, PluginEntry};
 
 use crate::Key;
 
@@ -66,7 +66,10 @@ impl std::str::FromStr for Public {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let id: nebula_proto::BlobId = text.trim().parse().map_err(|_| "a public key is 64 hexadecimal digits")?;
+        let id: nebula_proto::BlobId = text
+            .trim()
+            .parse()
+            .map_err(|_| "a public key is 64 hexadecimal digits")?;
         VerifyingKey::from_bytes(&id.0)
             .map(Self)
             .map_err(|_| "not a public key")
