@@ -59,6 +59,9 @@ pub struct JobSpec {
     pub title: String,
     /// The registered kind of work ("bake.lightmap"), which says how to run it.
     pub kind: String,
+    /// The version of the builder the job needs, or 0 for work that only the
+    /// process that made it can run.
+    pub version: u32,
     pub lane: LaneKind,
     /// Jobs of the same build that must succeed first.
     pub needs: Vec<JobId>,
@@ -72,6 +75,7 @@ impl JobSpec {
         Self {
             title: title.into(),
             kind: kind.into(),
+            version: 0,
             lane,
             needs: Vec::new(),
             expected_ms: 0,
