@@ -92,7 +92,7 @@ impl Config {
             log: var("NEBULA_RUSTC_LOG").map(PathBuf::from),
             report: var("NEBULA_RUSTC_REPORT").map(PathBuf::from),
             link: var("NEBULA_RUSTC_LINK").is_none_or(|v| v.trim() != "0"),
-            tries: number("NEBULA_RUSTC_TRIES", 2).clamp(1, 20) as u32,
+            tries: number("NEBULA_RUSTC_TRIES", 3).clamp(1, 20) as u32,
             require: var("NEBULA_RUSTC_REQUIRE").is_some_and(|v| v.trim() == "1"),
             policy: Policy {
                 only: names("NEBULA_MACHINES"),
