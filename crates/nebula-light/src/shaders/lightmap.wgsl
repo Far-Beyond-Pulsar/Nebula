@@ -17,9 +17,10 @@ struct Params {
     // 1: the texel's own direct light is baked too; 0: indirect only (a
     // renderer that lights direct at runtime).
     direct:            u32,
+    // The band of the atlas's rows this dispatch bakes; `out_lm` holds them.
+    first_row:         u32,
+    rows:              u32,
     _pad0:             u32,
-    _pad1:             u32,
-    _pad2:             u32,
 }
 
 struct Vertex {
@@ -224,12 +225,13 @@ fn texel_world_pos(lm_uv: vec2<f32>) -> TexelInfo {
 @compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let res = params.resolution;
-    if gid.x >= res || gid.y >= res { return; }
+    if gid.x >= res || gid.y >= params.rows { return; }
+    let at = vec2<u32>(gid.x, gid.y + params.first_row);
 
     // Seed RNG per-texel
-    rng_state = gid.x + gid.y * res + params.frame_seed * res * res;
+    rng_state = at.x + at.y * res + params.frame_seed * res * res;
 
-    let lm_uv = (vec2<f32>(gid.xy) + 0.5) / f32(res);
+    let lm_uv = (vec2<f32>(at) + 0.5) / f32(res);
     let texel  = texel_world_pos(lm_uv);
 
     if !texel.valid {

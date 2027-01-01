@@ -8,12 +8,107 @@ use nebula_core::{
     traits::BakePass,
 };
 use nebula_gpu::texture::{BakeTexture, TextureFormat2D};
+use std::ops::Range;
 
 /// GPU path-traced lightmap baker.
 ///
 /// Construct with `LightmapBaker::default()`, then call [`BakePass::execute`].
 #[derive(Default)]
 pub struct LightmapBaker;
+
+/// A band of the atlas's rows, baked.
+///
+/// A texel reads the scene and its own place in the atlas only, so the bands of
+/// one atlas, baked on the same kind of GPU and put together in row order, are
+/// the atlas [`BakePass::execute`] makes, byte for byte. Different GPUs may
+/// round differently, which can show where bands meet.
+pub struct LightmapRows {
+    /// The side of the whole atlas.
+    pub resolution: u32,
+    /// `width × rows` RGBA texels, as [`LightmapOutput::texels`].
+    pub texels: Vec<u8>,
+    /// Every mesh's region of the whole atlas.
+    pub atlas_regions: Vec<AtlasRegion>,
+}
+
+impl LightmapBaker {
+    /// The side of the atlas `config` bakes.
+    pub fn resolution(config: &LightmapConfig) -> u32 {
+        config.resolution.clamp(64, nebula_gpu::MAX_TEXTURE_DIM)
+    }
+
+    /// Bake the rows `rows` of the atlas, which lie within its resolution and
+    /// are not empty.
+    pub fn bake_rows(
+        scene: &SceneGeometry,
+        config: &LightmapConfig,
+        ctx: &BakeContext,
+        rows: Range<u32>,
+        reporter: &dyn ProgressReporter,
+    ) -> Result<LightmapRows, NebulaError> {
+        let res = Self::resolution(config);
+        assert!(
+            !rows.is_empty() && rows.end <= res,
+            "rows {rows:?} of an atlas of {res}"
+        );
+
+        // ── Step 1: upload scene geometry to GPU ──────────────────────────
+        // Each lightmapped mesh's region comes first: the bake writes a
+        // mesh's texels into its region, so its lightmap UVs are remapped
+        // there before any texel is found.
+        reporter.step("lightmap", 0, "uploading scene geometry");
+        let regions = build_atlas_regions(scene);
+        let (vertex_buf, index_buf, mesh_info_buf) = upload_scene_geometry(scene, &regions, ctx)?;
+
+        // ── Step 2: upload lights ─────────────────────────────────────────
+        reporter.step("lightmap", 1, "uploading light data");
+        let light_buf = upload_lights(scene, ctx)?;
+
+        // ── Step 3: dispatch bake compute passes ──────────────────────────
+        let height = rows.end - rows.start;
+        reporter.step(
+            "lightmap",
+            2,
+            &format!(
+                "baking {res}×{height} of {res}×{res} ({}spp, {} bounces)",
+                config.samples_per_texel, config.bounce_count
+            ),
+        );
+        let format = if config.hdr_output {
+            TextureFormat2D::RGBA32F
+        } else {
+            TextureFormat2D::RGBA16F
+        };
+        let lightmap = BakeTexture::new(
+            &ctx.device,
+            "nebula_lightmap",
+            res,
+            height,
+            format,
+            1,
+            wgpu::TextureUsages::empty(),
+        );
+        dispatch_lightmap_passes(
+            scene,
+            config,
+            ctx,
+            &lightmap,
+            rows.start,
+            &vertex_buf,
+            &index_buf,
+            &mesh_info_buf,
+            &light_buf,
+        )?;
+
+        // ── Step 4: readback ──────────────────────────────────────────────
+        reporter.step("lightmap", 3, "reading back texels");
+        Ok(LightmapRows {
+            resolution: res,
+            texels: lightmap.read_back(&ctx.device, &ctx.queue),
+            atlas_regions: regions.into_iter().flatten().collect(),
+        })
+    }
+}
 
 #[async_trait(?Send)]
 impl BakePass for LightmapBaker {
@@ -31,66 +126,15 @@ impl BakePass for LightmapBaker {
         ctx: &BakeContext,
         reporter: &dyn ProgressReporter,
     ) -> Result<LightmapOutput, NebulaError> {
-        let res = config.resolution.clamp(64, nebula_gpu::MAX_TEXTURE_DIM);
         reporter.begin("lightmap", 4);
-
-        // ── Step 1: upload scene geometry to GPU ──────────────────────────
-        // Each lightmapped mesh's region comes first: the bake writes a
-        // mesh's texels into its region, so its lightmap UVs are remapped
-        // there before any texel is found.
-        reporter.step("lightmap", 0, "uploading scene geometry");
-        let regions = build_atlas_regions(scene);
-        let (vertex_buf, index_buf, mesh_info_buf) = upload_scene_geometry(scene, &regions, ctx)?;
-
-        // ── Step 2: upload lights ─────────────────────────────────────────
-        reporter.step("lightmap", 1, "uploading light data");
-        let light_buf = upload_lights(scene, ctx)?;
-
-        // ── Step 3: dispatch bake compute passes ──────────────────────────
-        reporter.step(
-            "lightmap",
-            2,
-            &format!(
-                "baking {}×{} ({}spp, {} bounces)",
-                res, res, config.samples_per_texel, config.bounce_count
-            ),
-        );
-        let format = if config.hdr_output {
-            TextureFormat2D::RGBA32F
-        } else {
-            TextureFormat2D::RGBA16F
-        };
-        let lightmap = BakeTexture::new(
-            &ctx.device,
-            "nebula_lightmap",
-            res,
-            res,
-            format,
-            1,
-            wgpu::TextureUsages::empty(),
-        );
-        dispatch_lightmap_passes(
-            scene,
-            config,
-            ctx,
-            &lightmap,
-            &vertex_buf,
-            &index_buf,
-            &mesh_info_buf,
-            &light_buf,
-        )?;
-
-        // ── Step 4: readback ──────────────────────────────────────────────
-        reporter.step("lightmap", 3, "reading back texels");
-        let texels = lightmap.read_back(&ctx.device, &ctx.queue);
-
-        let atlas_regions: Vec<AtlasRegion> = regions.into_iter().flatten().collect();
+        let res = Self::resolution(config);
+        let baked = Self::bake_rows(scene, config, ctx, 0..res, reporter)?;
         let config_json = serde_json::to_string(config).unwrap_or_else(|_| "{}".to_owned());
 
         reporter.finish(
             "lightmap",
             true,
-            &format!("{} texels written", texels.len()),
+            &format!("{} texels written", baked.texels.len()),
         );
 
         Ok(LightmapOutput {
@@ -98,8 +142,8 @@ impl BakePass for LightmapBaker {
             height: res,
             channels: 4,
             is_f32: config.hdr_output,
-            texels,
-            atlas_regions,
+            texels: baked.texels,
+            atlas_regions: baked.atlas_regions,
             config_json,
         })
     }
@@ -301,6 +345,7 @@ fn dispatch_lightmap_passes(
     config: &LightmapConfig,
     ctx: &BakeContext,
     lightmap: &nebula_gpu::texture::BakeTexture,
+    first_row: u32,
     vbuf: &wgpu::Buffer,
     ibuf: &wgpu::Buffer,
     mbuf: &wgpu::Buffer,
@@ -321,12 +366,14 @@ fn dispatch_lightmap_passes(
         max_ray_dist: f32,
         frame_seed: u32,
         direct: u32,
-        _pad: [u32; 3],
+        first_row: u32,
+        rows: u32,
+        _pad: u32,
     }
 
     let total_indices: usize = scene.meshes.iter().map(|m| m.indices.len()).sum();
     let params = LmParams {
-        resolution: config.resolution,
+        resolution: lightmap.width,
         samples_per_texel: config.samples_per_texel,
         bounce_count: config.bounce_count,
         num_lights: scene.lights.iter().filter(|l| l.bake_enabled).count() as u32,
@@ -335,7 +382,9 @@ fn dispatch_lightmap_passes(
         max_ray_dist: config.max_ray_distance,
         frame_seed: 0x12345678,
         direct: u32::from(config.direct),
-        _pad: [0; 3],
+        first_row,
+        rows: lightmap.height,
+        _pad: 0,
     };
 
     use wgpu::util::DeviceExt;
@@ -454,8 +503,7 @@ fn dispatch_lightmap_passes(
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         let wg = WORKGROUP_SIZE;
-        let res = config.resolution;
-        pass.dispatch_workgroups(res.div_ceil(wg), res.div_ceil(wg), 1);
+        pass.dispatch_workgroups(lightmap.width.div_ceil(wg), lightmap.height.div_ceil(wg), 1);
     }
     ctx.queue.submit(std::iter::once(enc.finish()));
     let _ = ctx.device.poll(wgpu::PollType::wait_indefinitely());
