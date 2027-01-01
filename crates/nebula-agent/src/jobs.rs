@@ -116,7 +116,12 @@ struct JobDir(PathBuf);
 
 impl Drop for JobDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // On a thread of its own: deleting waits for a busy disk, and this
+        // may be one of the threads the heartbeats are sent from.
+        let dir = std::mem::take(&mut self.0);
+        std::thread::spawn(move || {
+            let _ = std::fs::remove_dir_all(dir);
+        });
     }
 }
 

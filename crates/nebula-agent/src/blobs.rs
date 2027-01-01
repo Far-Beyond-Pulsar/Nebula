@@ -1,10 +1,10 @@
 //! Serving the store to others, and fetching from theirs.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 use nebula_net::{Cluster, Conn, Handler, Key, Peers};
 use nebula_proto::wire::{Request, Response, Role};
@@ -186,7 +186,7 @@ impl Fetcher {
         blob: BlobId,
         temp: &std::path::Path,
     ) -> Result<PathBuf, Unfetched> {
-        let mut file = std::fs::File::create(temp).map_err(here)?;
+        let mut file = tokio::fs::File::create(temp).await.map_err(here)?;
         let mut offset = 0;
         loop {
             let request = Request::GetBlob { blob, offset };
@@ -200,11 +200,12 @@ impl Fetcher {
             if total > self.store.limit() || offset > total || (data.is_empty() && offset < total) {
                 return Err(here("the blob does not fit"));
             }
-            file.write_all(&data).map_err(here)?;
+            file.write_all(&data).await.map_err(here)?;
             if offset == total {
                 break;
             }
         }
+        file.flush().await.map_err(here)?;
         drop(file);
         self.peers.give(address, conn);
         let store = self.store.clone();

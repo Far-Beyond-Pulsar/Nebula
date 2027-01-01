@@ -132,6 +132,37 @@ fn respell(bytes: &mut [u8], root: &str) {
     }
 }
 
+/// Put a blob where the compiler will look for it. A compiled library, which
+/// is most of the bytes and which nothing writes to, is linked instead of
+/// copied: a linked build reads gigabytes of them for every compile. Anything
+/// else is copied, so that a crate's macro cannot write into the store.
+fn place(blob: &Path, to: &Path) -> io::Result<()> {
+    const COMPILED: &[&str] = &[
+        "rlib", "rmeta", "lib", "a", "o", "obj", "dll", "so", "dylib",
+    ];
+    let compiled = to
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| COMPILED.contains(&e));
+    // A link fails across drives, and past a file's limit of links.
+    if compiled && std::fs::hard_link(blob, to).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(blob, to).map(drop)
+}
+
+/// Run the compiler below everything else on the machine, the agent that has to
+/// keep telling the cluster it is there included.
+fn yield_to_others(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        std::os::windows::process::CommandExt::creation_flags(command, BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+
 /// Say what was being done with which file: "the system cannot find the path"
 /// alone names neither.
 fn at<T>(what: &str, path: &Path, done: io::Result<T>) -> io::Result<T> {
@@ -253,7 +284,7 @@ fn compile(
             at("creating", parent, std::fs::create_dir_all(parent))?;
         }
         let blob = fetch_blob(file.blob).map_err(io::Error::other)?;
-        at("writing", &to, std::fs::copy(&blob, &to))?;
+        at("writing", &to, place(&blob, &to))?;
         given.insert(to);
     }
     log(&format!("{} input files", manifest.files.len()));
@@ -279,6 +310,7 @@ fn compile(
     if cfg!(target_env = "msvc") && manifest.linker.is_some() {
         command.arg("-Clink-arg=/PDBALTPATH:%_PDB%");
     }
+    yield_to_others(&mut command);
     let cwd = under(&root, &manifest.cwd)?;
     command.current_dir(&cwd);
     for (name, _) in std::env::vars_os() {
@@ -338,6 +370,11 @@ fn compile(
             }
         }
         for (path, here) in wanted {
+            // The export table of a library: nothing reads it after the link,
+            // and it names the folder it was made in.
+            if path.ends_with(".exp") {
+                continue;
+            }
             let mut bytes = at("reading", &here, std::fs::read(&here))?;
             if path.ends_with(".d") {
                 bytes = without_root(&bytes, &root_text);
