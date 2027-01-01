@@ -3,7 +3,7 @@
 
 mod federation;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nebula_net::{Cluster, Handler, Keys};
 use nebula_proto::wire::{
-    AgentInfo, BuildStatus, BuildSummary, CheckAnswer, ClusterStatus, CoordinatorStatus, Heartbeat,
-    JobResult, JobState, PluginChange, Request, Response, Role, Submission, Verdict, HOLD_MS,
-    PROTOCOL,
+    AgentInfo, BuildStatus, BuildSummary, CheckAnswer, ClusterStatus, CompileNote,
+    CoordinatorStatus, Heartbeat, JobResult, JobState, PluginChange, Request, Response, Role,
+    Submission, Verdict, HOLD_MS, PROTOCOL,
 };
 use nebula_proto::{BuildId, BuilderRef, EventKind, JobId};
 use openraft::error::{ClientWriteError, RaftError};
@@ -140,9 +140,39 @@ impl Session {
     }
 }
 
+/// The latest compiles kept off the agents, by revision.
+#[derive(Default)]
+struct Notes {
+    held: VecDeque<(u64, CompileNote)>,
+    last: u64,
+}
+
+impl Notes {
+    /// `now` keeps revisions rising across leaders, so that a viewer's `after`
+    /// stays good when another one takes over.
+    fn add(&mut self, note: CompileNote, now: u64) {
+        self.last = (self.last + 1).max(now << 10);
+        self.held.push_back((self.last, note));
+        if self.held.len() > MAX_NOTES {
+            self.held.pop_front();
+        }
+    }
+
+    fn after(&self, after: u64) -> (Vec<CompileNote>, u64) {
+        let new = self.held.iter().filter(|(at, _)| *at > after);
+        let new: Vec<_> = new.take(NOTES_PER_ANSWER).collect();
+        let next = new.last().map_or(after, |(at, _)| *at);
+        (new.into_iter().map(|(_, n)| n.clone()).collect(), next)
+    }
+}
+
+const MAX_NOTES: usize = 5_000;
+const NOTES_PER_ANSWER: usize = 1_000;
+
 struct Core {
     session: Option<Session>,
     events: Events,
+    notes: Notes,
     /// What the root last told this cell.
     welcome: Welcome,
 }
@@ -873,6 +903,23 @@ impl Node {
                 let (runs, next) = lock(&self.core).events.history.after(after);
                 Ok(Response::History { runs, next })
             }
+            Request::Note(mut note) => {
+                drop(self.session()?);
+                // One note never takes much memory.
+                let mut end = note.why.len().min(2_000);
+                while !note.why.is_char_boundary(end) {
+                    end -= 1;
+                }
+                note.why.truncate(end);
+                let now = self.now();
+                lock(&self.core).notes.add(*note, now);
+                Ok(Response::Ok)
+            }
+            Request::Notes { after } => {
+                drop(self.session()?);
+                let (notes, next) = lock(&self.core).notes.after(after);
+                Ok(Response::Notes { notes, next })
+            }
             Request::ChangePlugins(change) => {
                 let large = matches!(&change, PluginChange::Put(entry)
                     if encoded_size(entry) > MAX_SUBMISSION_BYTES);
@@ -987,6 +1034,7 @@ impl Coordinator {
             core: Mutex::new(Core {
                 session: None,
                 events: Events::default(),
+                notes: Notes::default(),
                 welcome: Welcome::default(),
             }),
             wake: Notify::new(),

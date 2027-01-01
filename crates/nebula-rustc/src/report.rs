@@ -5,7 +5,10 @@
 use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nebula_proto::wire::CompileNote;
+
 use crate::config::Config;
+use crate::remote;
 
 /// The report is started again when it passes this size.
 const MAX_REPORT: u64 = 16 << 20;
@@ -38,6 +41,30 @@ fn write(
     code: &str,
     why: &str,
 ) {
+    let cargo = |name: &str| std::env::var(name).unwrap_or_default();
+    let end_ms = now_ms();
+    // What an agent did is in the cluster's lane history; the rest is told.
+    if !code.is_empty() && code != "no-cluster" && !config.coordinators.is_empty() {
+        let host = cargo(if cfg!(windows) {
+            "COMPUTERNAME"
+        } else {
+            "HOSTNAME"
+        });
+        remote::note(
+            config,
+            CompileNote {
+                host,
+                package: cargo("CARGO_PKG_NAME"),
+                version: cargo("CARGO_PKG_VERSION"),
+                name: name.into(),
+                place: place.into(),
+                code: code.into(),
+                why: why.into(),
+                start_ms,
+                end_ms,
+            },
+        );
+    }
     let Some(path) = &config.report else { return };
     let line = serde_json::json!({
         "crate": name,
@@ -48,7 +75,7 @@ fn write(
         "code": code,
         "why": why,
         "start_ms": start_ms,
-        "end_ms": now_ms(),
+        "end_ms": end_ms,
     });
     let full = std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_REPORT);
     let file = std::fs::OpenOptions::new()

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use nebula_client::{Client, Keys};
-use nebula_proto::wire::{JobState, Requirements, Submission, Verdict};
+use nebula_proto::wire::{CompileNote, JobState, Requirements, Submission, Verdict};
 use nebula_proto::{BlobId, BuildId, EventKind, Graph, JobSpec, LaneKind};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at, Instant};
@@ -166,6 +166,29 @@ async fn send(config: &Config, title: &str, gathered: &Gathered) -> Result<Compi
     };
     let machine = ran_on.and_then(|m| status.machines.get(m).cloned());
     Ok((decode(&client.download(output).await?)?, machine))
+}
+
+/// Send `note` to the leader, giving up soon: a viewer missing a line matters
+/// less than a compile waiting for it.
+pub fn note(config: &Config, note: CompileNote) {
+    let Some(key) = config.submit_key.clone() else {
+        return;
+    };
+    let keys = Keys {
+        submit: Some(key),
+        ..Keys::default()
+    };
+    let soon = std::time::Duration::from_secs(1);
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let _ = runtime.block_on(timeout(soon, async {
+        let client = Client::connect_with(config.coordinators.clone(), &keys, soon).await?;
+        client.note(note).await
+    }));
 }
 
 /// Run `gathered` on the cluster.

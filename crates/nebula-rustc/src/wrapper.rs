@@ -471,7 +471,7 @@ pub fn run(config: &Config, call: &Call) -> i32 {
     }
     log::line(log, &format!("{name}: compiling here: {}", why.why));
     // A question about the compiler is no compile of a crate.
-    if config.report.is_none() || why.code == "query" {
+    if why.code == "query" || (config.report.is_none() && why.code == "no-cluster") {
         return run_here(config, call);
     }
     // Stay beside the compile, to say how long it took.
