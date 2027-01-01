@@ -14,8 +14,10 @@ use crate::config::Config;
 use crate::gather::Gathered;
 use crate::manifest::{builder_ref, decode, encode, Answer, BUILDER_VERSION};
 
-/// How long to wait for a coordinator before compiling here instead.
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long to wait for a coordinator before compiling here instead. Long
+/// enough for the group to choose a new leader, which takes a busy machine some
+/// seconds. A cluster that is down altogether is told apart by [`reachable`].
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
 /// How many files are uploaded at once.
 const UPLOADS: usize = 16;
 

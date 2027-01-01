@@ -235,6 +235,17 @@ fn send(
     Ok((manifest, answer))
 }
 
+/// The line of a failed compile's messages that best says what failed.
+fn first_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .find(|line| line.contains("error"))
+        .or_else(|| text.lines().next())
+        .unwrap_or("it said nothing");
+    line.chars().take(400).collect()
+}
+
 /// Do what cargo asked and return the exit code.
 pub fn run(config: &Config, call: &Call) -> i32 {
     if config.coordinators.is_empty() {
@@ -251,7 +262,11 @@ pub fn run(config: &Config, call: &Call) -> i32 {
         // A failure may be this cluster's and not the code's (a missing
         // system library, say), and this machine's compiler has the last word.
         Ok((_, answer)) if answer.code != 0 => {
-            format!("the remote compile exited with {}", answer.code)
+            format!(
+                "the remote compile exited with {}: {}",
+                answer.code,
+                first_error(&answer.stderr)
+            )
         }
         Ok((manifest, answer)) => match write_outputs(&manifest, &answer) {
             Ok(()) => {

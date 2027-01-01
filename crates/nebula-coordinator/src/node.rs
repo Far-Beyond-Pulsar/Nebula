@@ -550,6 +550,13 @@ impl Node {
             }));
         }
         needs.truncate(1_000);
+        // Agents may not have found a new leader yet: do not say no meanwhile.
+        while let Ok((answer, true)) = self.check(&needs) {
+            if !matches!(answer.verdict, Verdict::WillNot(_)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
         self.check_anywhere(needs).await
     }
 
