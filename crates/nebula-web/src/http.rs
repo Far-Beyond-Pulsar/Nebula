@@ -78,6 +78,16 @@ impl Site {
                 "text/css; charset=utf-8",
                 include_str!("../web/style.css").into(),
             ),
+            "/data.js" => (
+                "200 OK",
+                "text/javascript; charset=utf-8",
+                include_str!("../web/data.js").into(),
+            ),
+            "/lanes.js" => (
+                "200 OK",
+                "text/javascript; charset=utf-8",
+                include_str!("../web/lanes.js").into(),
+            ),
             "/app.js" => (
                 "200 OK",
                 "text/javascript; charset=utf-8",
