@@ -297,6 +297,7 @@ fn submission() -> Submission {
         graph,
         inputs: vec![BlobId::of(b"a")],
         requirements: Vec::new(),
+        policy: Default::default(),
     }
 }
 

@@ -355,6 +355,7 @@ impl Cluster {
             graph,
             inputs,
             requirements: Vec::new(),
+            policy: Default::default(),
         })
     }
 

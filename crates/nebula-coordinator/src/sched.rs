@@ -276,6 +276,8 @@ struct Class {
     memory: u64,
     video: u64,
     gpu: Option<String>,
+    only: Vec<String>,
+    never: Vec<String>,
 }
 
 /// A piece of work to answer [`Scheduler::check`] about.
@@ -880,7 +882,8 @@ impl Scheduler {
                     && !lent.contains(&key)
                 {
                     // The cell's own builds go before what it runs for others.
-                    let order = (build.lent, Reverse(chain[i]), build.order, i);
+                    let priority = Reverse(work.policy.priority);
+                    let order = (build.lent, priority, Reverse(chain[i]), build.order, i);
                     jobs.push((order, key, build));
                 }
             }
@@ -960,7 +963,7 @@ impl Scheduler {
             let Some(needed) = build.needed(job) else {
                 continue;
             };
-            if self.looked.insert(key) {
+            if !work.policy.fresh && self.looked.insert(key) {
                 let cached = state
                     .results
                     .get(&result_key(&builder, input, &needed))
@@ -1009,6 +1012,8 @@ impl Scheduler {
                 memory: needs.memory_bytes,
                 video: needs.video_memory_bytes,
                 gpu: needs.gpu.clone(),
+                only: work.policy.only.clone(),
+                never: work.policy.never.clone(),
             };
             if any_refused {
                 let why = refusals
@@ -1031,7 +1036,8 @@ impl Scheduler {
                 (0..slots.len())
                     .filter(|&i| {
                         agents.get(&slots[i].name).is_some_and(|a| {
-                            meets(&a.info, class.lane, needs)
+                            work.policy.allows(&slots[i].name)
+                                && meets(&a.info, class.lane, needs)
                                 && ready(a, state, class.set, &class.builder)
                         })
                     })
@@ -1067,6 +1073,7 @@ impl Scheduler {
                 .iter()
                 .filter(|&(&i, _)| {
                     fits(i, &slots).is_some()
+                        && work.policy.allows(&slots[i].name)
                         && agents.get(&slots[i].name).is_some_and(|a| {
                             meets(&a.info, spec.lane, needs)
                                 && ready(a, state, build.set, &work.builder(job))

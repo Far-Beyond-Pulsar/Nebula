@@ -183,6 +183,7 @@ impl World {
             graph,
             inputs,
             requirements: Vec::new(),
+            policy: Default::default(),
         };
         loop {
             match client.submit(&submission).await {

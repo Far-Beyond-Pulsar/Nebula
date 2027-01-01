@@ -511,6 +511,7 @@ pub fn loan_order(state: &State, id: BuildId) -> Option<LoanOrder> {
             graph,
             inputs,
             requirements,
+            policy: Default::default(),
         },
         needed,
         set: build.set,

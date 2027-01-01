@@ -146,6 +146,7 @@ async fn send(config: &Config, title: &str, gathered: &Gathered) -> Result<Compi
             graph,
             inputs: vec![input],
             requirements: vec![requirements],
+            policy: config.policy.clone(),
         })
         .await?;
     let ran_on = match wait(&client, config, build).await {

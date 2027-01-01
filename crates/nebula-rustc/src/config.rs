@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use nebula_net::Key;
+use nebula_proto::wire::Policy;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -39,6 +40,14 @@ pub struct Config {
     /// `NEBULA_RUSTC_LINK=0` compiles programs, build scripts and proc macros
     /// here.
     pub link: bool,
+    /// `NEBULA_RUSTC_TRIES`: how many times a compile is tried on the cluster.
+    pub tries: u32,
+    /// `NEBULA_RUSTC_REQUIRE=1`: a compile the cluster does not do fails,
+    /// instead of running here.
+    pub require: bool,
+    /// `NEBULA_MACHINES` and `NEBULA_EXCLUDE_MACHINES` (names, separated by
+    /// commas), `NEBULA_PRIORITY`, and `NEBULA_CACHE=0` to use no kept result.
+    pub policy: Policy,
 }
 
 impl Config {
@@ -51,6 +60,15 @@ impl Config {
             var(name)
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(default)
+        };
+        let names = |name: &str| -> Vec<String> {
+            var(name)
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+                .map(str::to_owned)
+                .collect()
         };
         Self {
             coordinators: var("NEBULA_COORDINATORS")
@@ -74,6 +92,16 @@ impl Config {
             log: var("NEBULA_RUSTC_LOG").map(PathBuf::from),
             report: var("NEBULA_RUSTC_REPORT").map(PathBuf::from),
             link: var("NEBULA_RUSTC_LINK").is_none_or(|v| v.trim() != "0"),
+            tries: number("NEBULA_RUSTC_TRIES", 2).clamp(1, 20) as u32,
+            require: var("NEBULA_RUSTC_REQUIRE").is_some_and(|v| v.trim() == "1"),
+            policy: Policy {
+                only: names("NEBULA_MACHINES"),
+                never: names("NEBULA_EXCLUDE_MACHINES"),
+                priority: var("NEBULA_PRIORITY")
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0),
+                fresh: var("NEBULA_CACHE").is_some_and(|v| v.trim() == "0"),
+            },
         }
     }
 }
