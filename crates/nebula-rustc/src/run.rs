@@ -68,13 +68,59 @@ fn contains(bytes: &[u8], needle: &[u8]) -> bool {
     bytes.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Take the root off every path written in `bytes`.
-fn without_root(bytes: &[u8], root: &str) -> Vec<u8> {
+/// `path` without the `\\?\` that Windows puts before a canonical path, which
+/// a compiler cannot take as its working folder.
+fn plain(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// The drive letters of the paths a Windows machine sent; none from elsewhere.
+fn drives(manifest: &Manifest) -> BTreeSet<char> {
+    manifest
+        .files
+        .iter()
+        .map(|file| &file.path)
+        .chain(&manifest.dirs)
+        .filter_map(|path| {
+            let mut chars = path.chars();
+            let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+            (chars.next() == Some(':')).then_some(letter)
+        })
+        .collect()
+}
+
+/// What turns a path under `root` back into the one the other machine has:
+/// each drive folder into its drive, and the root into nothing. Both are also
+/// matched as JSON writes them, as in the compiler's messages.
+fn rewrites(root: &str, drives: &BTreeSet<char>) -> Vec<(String, String)> {
+    let mut plain: Vec<(String, String)> = drives
+        .iter()
+        .map(|d| (format!("{root}\\{d}"), format!("{d}:")))
+        .collect();
+    plain.push((root.to_owned(), String::new()));
+    let escaped: Vec<_> = plain
+        .iter()
+        .filter(|(from, _)| from.contains('\\'))
+        .map(|(from, to)| (from.replace('\\', r"\\"), to.clone()))
+        .collect();
+    plain.extend(escaped);
+    plain
+}
+
+/// Apply the first of `rewrites` that matches, everywhere in `bytes`.
+fn without_root(bytes: &[u8], rewrites: &[(String, String)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i..].starts_with(root.as_bytes()) {
-            i += root.len();
+        let found = rewrites
+            .iter()
+            .find(|(from, _)| bytes[i..].starts_with(from.as_bytes()));
+        if let Some((from, to)) = found {
+            out.extend_from_slice(to.as_bytes());
+            i += from.len();
         } else {
             out.push(bytes[i]);
             i += 1;
@@ -139,7 +185,7 @@ fn compile(
     let parent = output.parent().filter(|p| !p.as_os_str().is_empty());
     let temp = TempDir::new(parent.unwrap_or(Path::new(".")))?;
     // The compiler names files by their real paths.
-    let root = temp.path().canonicalize()?.join("root");
+    let root = plain(temp.path().canonicalize()?).join("root");
     let rustc = resolve(Path::new("rustc"), temp.path())?;
     let here = Toolchain::of(&rustc)?;
     if here.commit_hash != manifest.commit_hash {
@@ -174,13 +220,18 @@ fn compile(
         return Err(error);
     }
     let root_text = utf8(&root)?.to_owned();
+    let drives = drives(&manifest);
+    let rewrites = rewrites(&root_text, &drives);
     let mut command = Command::new(&rustc);
-    // Ours is given first: where two apply, rustc takes the last, so the
-    // caller's own remappings win.
-    command
-        .arg(format!("--remap-path-prefix={root_text}=/"))
-        .args(args)
-        .current_dir(under(&root, &manifest.cwd)?);
+    // Ours are given first: where two apply, rustc takes the last, so a drive
+    // wins over the root and the caller's own remappings win over both.
+    command.arg(format!("--remap-path-prefix={root_text}=/"));
+    for drive in &drives {
+        command.arg(format!(
+            "--remap-path-prefix={root_text}\\{drive}={drive}:\\"
+        ));
+    }
+    command.args(args).current_dir(under(&root, &manifest.cwd)?);
     for (name, _) in std::env::vars_os() {
         if name
             .to_str()
@@ -230,7 +281,7 @@ fn compile(
         for (path, here) in wanted {
             let mut bytes = std::fs::read(here)?;
             if path.ends_with(".d") {
-                bytes = without_root(&bytes, &root_text);
+                bytes = without_root(&bytes, &rewrites);
             } else if contains(&bytes, root_text.as_bytes()) {
                 return Err(io::Error::other(format!(
                     "{path} holds a path of this machine's work root"
@@ -241,8 +292,8 @@ fn compile(
     }
     let answer = Answer {
         code,
-        stdout: without_root(&stdout, &root_text),
-        stderr: without_root(&stderr, &root_text),
+        stdout: without_root(&stdout, &rewrites),
+        stderr: without_root(&stderr, &rewrites),
         files,
     };
     log(&format!("rustc exited with {}", answer.code));
@@ -264,7 +315,18 @@ mod tests {
 
     #[test]
     fn the_root_is_taken_off() {
-        let text = without_root(b"/w/root/home/a: /w/root/home/b", "/w/root");
+        let unix = rewrites("/w/root", &BTreeSet::new());
+        let text = without_root(b"/w/root/home/a: /w/root/home/b", &unix);
         assert_eq!(text, b"/home/a: /home/b");
+    }
+
+    #[test]
+    fn a_windows_path_gets_its_drive_back() {
+        let windows = rewrites(r"D:\w\root", &BTreeSet::from(['C']));
+        let text = without_root(br"D:\w\root\C\p\a.rs: x", &windows);
+        assert_eq!(text, br"C:\p\a.rs: x");
+        let json = without_root(br#""D:\\w\\root\\C\\p\\a.rs""#, &windows);
+        assert_eq!(json, br#""C:\\p\\a.rs""#);
+        assert_eq!(plain(r"\\?\C:\w".into()), PathBuf::from(r"C:\w"));
     }
 }
