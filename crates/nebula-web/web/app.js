@@ -306,7 +306,13 @@ function tooltip() {
   tip.style.top = Math.min(pointer.clientY + 14, innerHeight - tip.offsetHeight - 6) + 'px';
 }
 let last = {};
-function set(id, html) { if (last[id] !== html) { $(id).innerHTML = last[id] = html; } }
+function set(id, html) {
+  if (last[id] === html) return;
+  // The overview's two columns scroll by themselves, and keep their place.
+  const scrolled = [...$(id).querySelectorAll('.split>*')].map(e => e.scrollTop);
+  $(id).innerHTML = last[id] = html;
+  $(id).querySelectorAll('.split>*').forEach((e, i) => e.scrollTop = scrolled[i] ?? 0);
+}
 function render() {
   // A press that is held must not have its target replaced under it.
   if (down) return;
