@@ -1621,6 +1621,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nebula-web"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nebula-agent",
+ "nebula-client",
+ "nebula-coordinator",
+ "nebula-net",
+ "nebula-proto",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ntapi"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

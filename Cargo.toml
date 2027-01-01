@@ -8,6 +8,7 @@ members = [
     "crates/nebula-agent",
     "crates/nebula-client",
     "crates/nebula-cli",
+    "crates/nebula-web",
     "crates/nebula-rustc",
     "crates/nebula-testhost",
     "crates/nebula-cluster-test",
