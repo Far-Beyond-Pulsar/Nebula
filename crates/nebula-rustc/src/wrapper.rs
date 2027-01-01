@@ -389,6 +389,17 @@ fn pass_on(answer: &Answer) -> i32 {
 /// The line of a failed compile's messages that best says what failed.
 fn first_error(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
+    // A linker's own errors say what is wrong; rustc's line only that it ran.
+    // They are inside a message, where JSON has made each line end an escape.
+    let linker: Vec<&str> = text
+        .split('\n')
+        .flat_map(|line| line.split("\\n"))
+        .filter(|line| line.contains("error LNK") || line.contains("undefined reference"))
+        .take(5)
+        .collect();
+    if !linker.is_empty() {
+        return linker.join(" | ").chars().take(2000).collect();
+    }
     let line = text
         .lines()
         .find(|line| line.contains("error"))
@@ -493,6 +504,16 @@ mod tests {
         ] {
             assert!(!is_the_codes_error(other.as_bytes()), "{other}");
         }
+    }
+
+    #[test]
+    fn the_linkers_own_lines_are_kept() {
+        let said = br#"{"level":"error","message":"linking failed","rendered":"error: linking failed\n  = note: a.obj : error LNK2019: unresolved external symbol x\r\n b.dll : fatal error LNK1120: 1 unresolved externals\n"}"#;
+        let kept = first_error(said);
+        assert!(
+            kept.contains("LNK2019") && kept.contains("LNK1120"),
+            "{kept}"
+        );
     }
 
     #[test]
