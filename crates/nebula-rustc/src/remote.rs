@@ -1,7 +1,7 @@
 //! Sending one compile to the cluster as a build of one job.
 
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nebula_client::{Client, Keys};
@@ -25,15 +25,42 @@ type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// How long one coordinator gets to take a connection.
 const CONNECT: std::time::Duration = std::time::Duration::from_millis(300);
+/// A cluster that took a connection this recently is busy, not gone: a compile
+/// waits for it this long before doing the work here.
+const BUSY: std::time::Duration = std::time::Duration::from_secs(60);
+const RECENT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Whether any coordinator takes a connection. Asked before anything is done
-/// for the cluster, so that one that is down costs a compile next to nothing.
+/// for the cluster, so that one that is down costs a compile next to nothing,
+/// unless it was there a moment ago.
 pub fn reachable(config: &Config) -> bool {
-    config.coordinators.iter().any(|addr| {
-        addr.to_socket_addrs().is_ok_and(|mut found| {
-            found.any(|socket| TcpStream::connect_timeout(&socket, CONNECT).is_ok())
-        })
-    })
+    let name = BlobId::of(config.coordinators.join(",").as_bytes());
+    let seen = std::env::temp_dir().join(format!("nebula-seen-{name}"));
+    reachable_since(&config.coordinators, &seen, BUSY)
+}
+
+/// `seen` is touched on each success, and its age says whether to wait.
+fn reachable_since(coordinators: &[String], seen: &Path, busy: std::time::Duration) -> bool {
+    let recent = std::fs::metadata(seen)
+        .and_then(|m| m.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < RECENT));
+    let started = std::time::Instant::now();
+    loop {
+        let connect = if recent { CONNECT * 5 } else { CONNECT };
+        let up = coordinators.iter().any(|addr| {
+            addr.to_socket_addrs().is_ok_and(|mut found| {
+                found.any(|socket| TcpStream::connect_timeout(&socket, connect).is_ok())
+            })
+        });
+        if up {
+            let _ = std::fs::write(seen, []);
+            return true;
+        }
+        if !recent || started.elapsed() >= busy {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 async fn upload_missing(
@@ -197,4 +224,36 @@ pub fn compile(config: &Config, title: &str, gathered: &Gathered) -> Result<Comp
         .enable_all()
         .build()?
         .block_on(send(config, title, gathered))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_cluster_seen_a_moment_ago_is_waited_for() {
+        let dir = std::env::temp_dir().join(format!("nebula-seen-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let seen = dir.join("seen");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cluster = [addr.to_string()];
+        drop(listener);
+
+        // Never seen: given up on at once.
+        let wait = std::time::Duration::from_secs(5);
+        let started = std::time::Instant::now();
+        assert!(!reachable_since(&cluster, &seen, wait));
+        assert!(started.elapsed() < wait);
+
+        // Seen a moment ago: waited for until it is back.
+        std::fs::write(&seen, []).unwrap();
+        let back = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::net::TcpListener::bind(addr).unwrap()
+        });
+        assert!(reachable_since(&cluster, &seen, wait));
+        drop(back.join().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
