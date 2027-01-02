@@ -44,7 +44,7 @@ function machines() {
     for (const gpu of [false, true]) {
       let number = 0;
       for (const a of g.agents) for (let i = 0; i < (gpu ? a.gpus.length : a.cpu_lanes); i++, number++) {
-        const place = `${a.name} · ${gpu ? 'GPU' : 'CPU'} lane ${i + 1}`, tag = gpu ? (gpus === 1 ? 'GPU' : `GPU${number}`) : String(number).padStart(2, '0');
+        const place = `${a.name} · ${laneName({machine: a.name, gpu, index: i})}`, tag = gpu ? (gpus === 1 ? 'GPU' : `GPU${number}`) : String(number).padStart(2, '0');
         // Each agent tells the load of the whole machine.
         const load = gpu ? gpuLoad(a, i) : g.agents[0].load.core_percent[number];
         const said = load == null ? (gpu ? 'How busy the card is, is not known.' : 'The machine has no core of this number.') : gpu ? `The graphics card is ${load}% busy.` : `Core ${tag} of the machine is ${load}% busy. Jobs are not tied to a core.`;
@@ -145,7 +145,7 @@ function drawBar(ctx, b, y, at, edge, far, t, flash, hovered) {
   // The bar as far as it is on screen; the times within it keep their places.
   const x = Math.max(edge - 4, at(b.start)), w = Math.min(far + 4, at(b.end)) - x;
   const j = b.named, shared = b.jobs.length > 1, running = j.end == null && !shared;
-  const colorFor = q => q.failed ? '#ef4444' : colorOf(buildOf(q));
+  const colorFor = q => q.fate === 'failed' ? '#ef4444' : q.fate ? '#eab308' : colorOf(buildOf(q));
   const solid = colorFor(j), fill = shared ? mix('#0a0a0a', solid, .46) : solid, h = ROW - 4;
   ctx.globalAlpha = L.picked && b.jobs.every(q => buildOf(q) !== L.picked) ? .15 : 1;
   const apart = w > 4 ? 1 : 0, wide = Math.max(1.5, w - apart);
@@ -157,6 +157,8 @@ function drawBar(ctx, b, y, at, edge, far, t, flash, hovered) {
     const fetching = at(j.run);
     if (fetching - at(j.start) >= 1) { ctx.fillStyle = '#848484'; ctx.fillRect(x, y, fetching - x, h); }
   }
+  // A compile that came here after it failed on the cluster.
+  if (!shared && j.redo) { ctx.fillStyle = '#eab308'; ctx.fillRect(x, y, 4, h); }
   // A light edge along the top gives the bar some depth.
   ctx.fillStyle = 'rgba(255,255,255,.14)'; ctx.fillRect(x, y, wide, 1);
   if (running && !STILL.matches) {
@@ -288,20 +290,23 @@ function tipOf(hit, at) {
     return [`${clock(when)} · ${ago(t - when)}`, `${count(D.jobs.values())} lanes busy on the cluster`, `${count(hereJobs())} compiles on this machine`, 'Click to zoom in.'];
   }
   const b = hit.bar, took = j => dur((j.end ?? t) - j.start);
+  const marked = j => ({failed: ' · failed', redone: ' · failed, then compiled here', again: ' · given up, run again'})[j.fate] ?? '';
   if (b.jobs.length === 1) {
     const j = b.jobs[0], lines = [j.title];
     if (!j.here && (j.label || j.title) !== j.title) lines.push(`Build: ${j.label}`);
     lines.push(hit.place);
     let said = took(j) + (j.end == null ? ' so far' : '');
     if (j.run != null && j.run - j.start > .1) said += `, ${dur(j.run - j.start)} of it fetching inputs`;
-    if (j.failed) said += ' · failed';
     lines.push(said, `Started ${clock(j.start)}`);
-    if (j.kept) lines.push(`Kept on this machine: ${j.kept}`);
+    if (j.here && !j.redo) lines.push(`Kept on this machine: ${j.kept}`);
+    const trouble = D.troubles.get(j.trouble);
+    if (trouble) lines.push({tone: trouble.fate === 'failed' ? 'err' : 'warn', why: verdict(trouble)}, {why: clip(trouble.line?.why && !j.why ? readable(trouble.line.why) : reasonFor(j), 700)}, 'Click for everything about it.');
     return lines;
   }
   const longest = [...b.jobs].sort((x, y) => (y.end - y.start) - (x.end - x.start));
-  return [`${b.jobs.length} jobs on ${hit.place}`, ...longest.slice(0, 12).map(j => `${unitOf(j.title)} · ${took(j)}${j.failed ? ' · failed' : ''}`), ...(b.jobs.length > 12 ? [`and ${b.jobs.length - 12} more`] : []), 'Click to zoom in.'];
+  return [`${b.jobs.length} jobs on ${hit.place}`, ...longest.slice(0, 12).map(j => `${unitOf(j.title)} · ${took(j)}${marked(j)}`), ...(b.jobs.length > 12 ? [`and ${b.jobs.length - 12} more`] : []), 'Click to zoom in.'];
 }
+const clip = (text, n) => text.length > n ? `${text.slice(0, n)}…` : text;
 
 /** What the pointer is over on a canvas. */
 function hitAt(canvas, clientX, clientY) {
@@ -317,7 +322,10 @@ function pressLane(hit) {
   }
   const b = hit.bar;
   if (!b) return false;
+  const j = b.jobs[0];
   if (b.jobs.length > 1) { const around = (b.end - b.start) / 10, span = Math.max(5, b.end - b.start + 2 * around); choose(span, b.start - around + span); }
-  else L.picked = L.picked === buildOf(b.jobs[0]) ? null : buildOf(b.jobs[0]);
+  // A failed one opens its record; any other points its build out.
+  else if (j.trouble && D.troubles.has(j.trouble)) return {trouble: j.trouble};
+  else L.picked = L.picked === buildOf(j) ? null : buildOf(j);
   return true;
 }

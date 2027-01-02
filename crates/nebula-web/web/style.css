@@ -117,3 +117,9 @@ td.wide{width:34%}tbody tr:hover{background:var(--box)}
 input[type=search]{width:280px}
 @media(prefers-reduced-motion:reduce){*,*::after{animation:none!important;transition:none!important}}
 @media(max-width:900px){.log div{grid-template-columns:64px 40px 1fr}.log div span:last-child{grid-column:1/-1}.gauge{display:none}}
+/* Failed compiles. */
+#tip{max-width:560px}#tip span.why{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--foreground);padding-top:3px;font-family:var(--mono)}#tip span.why.err{color:var(--danger);font-family:var(--sans)}#tip span.why.warn{color:var(--warning);font-family:var(--sans)}
+.panel.failed{border-color:color-mix(in srgb,var(--danger) 55%,transparent)}.panel.redone{border-color:color-mix(in srgb,var(--warning) 55%,transparent)}
+.record{display:grid;gap:12px;padding:12px}.record dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 16px}.record dt{color:var(--muted-fg)}
+.record h3{font-size:var(--sm);font-weight:600;padding-bottom:4px}.record pre{font:var(--xs)/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;background:var(--box);border:1px solid var(--border);border-radius:var(--radius);padding:8px 10px;margin-bottom:6px;max-height:320px;overflow:auto;user-select:text}
+.log .t-warn span:last-child{color:var(--warning)}.log [data-trouble]{cursor:pointer}.log [data-trouble]:hover{background:var(--hover)}

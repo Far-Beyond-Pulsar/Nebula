@@ -22,7 +22,7 @@ const agentState = a => !a.alive ? st('err', 'CircleX', 'Lost') : a.paused ? st(
 
 const TABS = [['overview', 'Overview', 'grid'], ['lanes', 'Build lanes', 'lanes'], ['stats', 'Statistics', 'chart'], ['plugins', 'Plugins', 'plug'], ['alerts', 'Alerts', 'TriangleAlert'], ['log', 'Log', 'log']];
 const SPANS = [['30 s', 30], ['2 min', 120], ['5 min', 300], ['10 min', 600], ['30 min', 1800]];
-let tab = 'overview', logBuild = null, logLines = null, level = 'all', filter = '', page = true, down = false;
+let tab = 'overview', logBuild = null, logLines = null, logTrouble = null, level = 'all', filter = '', page = true, down = false;
 
 /* ---------------- parts ---------------- */
 const card = (title, note, body, cls = '') => `<section class="panel ${cls}"><div class="bar header"><h2>${title}</h2><span class="sp"></span><span class="xs mut">${note}</span></div>${body}</section>`;
@@ -41,7 +41,7 @@ const machineChips = jobs => {
   for (const j of jobs) { const name = j.here ? 'This machine' : groups.find(g => g.agents.some(a => a.name === j.machine))?.short ?? j.machine; count.set(name, (count.get(name) ?? 0) + 1); }
   return [...count].sort((a, b) => b[1] - a[1]).map(([name, n]) => `<span class="chip">${esc(name)} ×${n}</span>`).join('');
 };
-const stateOf = (s, latest, t) => s.running.length ? st('inf', 'Activity', 'Running') : latest && t - s.end < PAUSE ? st('inf', 'Activity', 'Between compiles') : s.failed ? st('err', 'CircleX', 'Failed') : st('ok', 'CircleCheck', 'Done');
+const stateOf = (s, latest, t) => s.running.length ? st('inf', 'Activity', 'Running') : latest && t - s.end < PAUSE ? st('inf', 'Activity', 'Between compiles') : s.jobs.some(j => j.fate === 'failed') ? st('err', 'CircleX', 'Failed') : st('ok', 'CircleCheck', 'Done');
 
 function node(g) {
   const a = g.agents[0], load = a.load, slots = sum(g.agents, lanesOf), running = sum(g.agents, x => x.running);
@@ -62,6 +62,13 @@ function node(g) {
   </article>`;
 }
 
+function failedTile() {
+  const count = fate => [...D.troubles.values()].filter(t => t.fate === fate).length;
+  const failed = count('failed'), redone = count('redone'), again = count('again');
+  const more = [redone && `${redone} more failed on the cluster, then compiled here`, again && `${again} given up and run again`].filter(Boolean).join(' · ');
+  return tile('Failed', failed, more ? `<span class="warn">${more}</span>` : 'compiles', failed ? 'bad' : '');
+}
+
 function now_building(s, t) {
   const list = [...s.running].sort((a, b) => a.start - b.start);
   return list.length ? `<div class="now">${list.map(j => `<span class="unit" data-key="${esc(j.key)}" style="--c:${colorOf(buildOf(j))}"><b>${esc(unitOf(j.title))}</b><i>${dur(t - j.start)}</i></span>`).join('')}</div>` : '<div class="pad mut">Nothing is compiling on the cluster right now.</div>';
@@ -78,7 +85,7 @@ function overview() {
     tile('Compiles done', last ? last.cluster : 0, last ? `on the cluster since ${clock(last.start)}` : 'none seen yet'),
     tile('Per minute', recent, 'finished in the last 60 s'),
     tile('Kept on this machine', D.compiles.length ? (last ? last.here : 0) : '<small class="missing">not known</small>', D.compiles.length ? 'in this build' : 'no report of nebula-rustc'),
-    tile('Failed', sum([...D.builds.values()], b => b.failed), 'jobs the cluster reported', sum([...D.builds.values()], b => b.failed) ? 'bad' : ''),
+    failedTile(),
     tile('Build time', last ? dur((last.running.length ? t : last.end) - last.start) : '–', last ? (last.running.length ? 'and counting' : `ended ${clock(last.end)}`) : 'no build yet')
   ];
   const named = [...D.builds.values()].filter(b => !b.label.startsWith('rustc '));
@@ -86,7 +93,7 @@ function overview() {
     ...named.sort((a, b) => b.seen_ns - a.seen_ns).slice(0, 20).map(b => {
       const jobs = [...D.jobs.values()].filter(j => j.build === b.id);
       const start = Math.min(...jobs.map(j => j.start), b.seen_ns / 1e9), end = Math.max(...jobs.map(j => j.end ?? t), start);
-      return `<tr class="click" data-build="${esc(b.id)}" data-key="${esc(b.id)}"><td><i class="sw" style="--c:${colorOf(b.label)}"></i> ${esc(b.label)}</td><td>${b.failed ? st('err', 'CircleX', 'Failed') : b.done < b.jobs ? st('inf', 'Activity', 'Running') : st('ok', 'CircleCheck', 'Done')}</td><td><div class="prog" style="--c:${colorOf(b.label)}"><i class="d" style="width:${(b.done - b.failed) / Math.max(1, b.jobs) * 100}%"></i><i class="f" style="width:${b.failed / Math.max(1, b.jobs) * 100}%"></i></div></td><td class="mono">${b.done}/${b.jobs}</td><td>${machineChips(jobs)}</td><td class="mono">${dur(end - start)}</td></tr>`;
+      return `<tr class="click" data-build="${esc(b.id)}" data-key="${esc(b.id)}"><td><i class="sw" style="--c:${colorOf(b.label)}"></i> ${esc(b.label)}</td><td>${b.failed && !(jobs.length && jobs.every(j => j.fate !== 'failed')) ? st('err', 'CircleX', 'Failed') : b.done < b.jobs ? st('inf', 'Activity', 'Running') : st('ok', 'CircleCheck', 'Done')}</td><td><div class="prog" style="--c:${colorOf(b.label)}"><i class="d" style="width:${(b.done - b.failed) / Math.max(1, b.jobs) * 100}%"></i><i class="f" style="width:${b.failed / Math.max(1, b.jobs) * 100}%"></i></div></td><td class="mono">${b.done}/${b.jobs}</td><td>${machineChips(jobs)}</td><td class="mono">${dur(end - start)}</td></tr>`;
     }),
     ...all.slice(-8).reverse().map(x => {
       const jobs = x.jobs.filter(j => buildOf(j) === 'Rust compiles'), running = jobs.filter(j => !j.here && j.end == null).length;
@@ -132,8 +139,9 @@ function lanes() {
     }
     return `<section class="machine" data-key="${esc(m.key)}"><div class="bar header head" data-panel="${esc(m.key)}"><span class="fold">${open ? '▾' : '▸'}</span><h2>${esc(m.name)}</h2><span class="sp"></span><span class="xs mono mut">${esc(note)}</span>${state}</div>${open ? `<canvas data-lanes="${esc(m.key)}"></canvas>` : ''}</section>`;
   }).join('');
+  const marks = '<span class="warn">Amber: failed or given up, then run again</span><span class="err">Red: failed</span>';
   return `<div class="sticky"><div class="bar header"><span>Window</span>${SPANS.map(([l, v]) => `<button data-span="${v}" aria-pressed="${!L.zoomEnd && L.span === v}">${l}</button>`).join('')}<span class="divider"></span>${key}<span class="sp"></span>${L.zoomEnd ? `<span class="xs mut">Zoomed in, ending ${ago(Math.max(0, t - L.zoomEnd))}</span><button class="outline" data-span="${L.span}">Follow the builds</button>` : ''}</div>
-    <div class="bar header xs mut">${legend}<span>Outlined: running</span><span>Grey: fetching inputs</span><span>Pale: short jobs together, click to zoom in</span><span class="err">Red: failed</span></div>${spread}
+    <div class="bar header xs mut">${legend}<span>Outlined: running</span><span>Grey: fetching inputs</span><span>Pale: short jobs together, click to zoom in</span>${marks}</div>${spread}
     <div class="strip" title=""><canvas data-strip></canvas></div></div>
     ${panels || empty('No agents', "Start an agent and give it the coordinators' addresses.")}`;
 }
@@ -164,7 +172,7 @@ function stats() {
   }).join('');
   const slowest = [...last.jobs].sort((a, b) => ((b.end ?? t) - b.start) - ((a.end ?? t) - a.start)).slice(0, 12);
   const most = Math.max(1, ...slowest.map(j => (j.end ?? t) - j.start));
-  const table = `<div class="scrollx"><table><thead><tr><th>Crate</th><th>Machine</th><th>Fetching</th><th>Time</th><th class="wide"></th></tr></thead><tbody>${slowest.map(j => `<tr><td class="mono">${esc(unitOf(j.title))}${j.end == null ? ' <span class="inf xs">running</span>' : ''}</td><td>${esc(j.here ? 'This machine' : j.machine)}</td><td class="mono mut">${j.run != null ? dur(j.run - j.start) : '–'}</td><td class="mono">${dur((j.end ?? t) - j.start)}</td><td class="wide"><div class="track bare"><u style="width:${((j.end ?? t) - j.start) / most * 100}%;background:${j.failed ? '#ef4444' : j.here ? '#c98500' : '#3987e5'}"></u></div></td></tr>`).join('')}</tbody></table></div>`;
+  const table = `<div class="scrollx"><table><thead><tr><th>Crate</th><th>Machine</th><th>Fetching</th><th>Time</th><th class="wide"></th></tr></thead><tbody>${slowest.map(j => `<tr><td class="mono">${esc(unitOf(j.title))}${j.end == null ? ' <span class="inf xs">running</span>' : ''}</td><td>${esc(j.here ? 'This machine' : j.machine)}</td><td class="mono mut">${j.run != null ? dur(j.run - j.start) : '–'}</td><td class="mono">${dur((j.end ?? t) - j.start)}</td><td class="wide"><div class="track bare"><u style="width:${((j.end ?? t) - j.start) / most * 100}%;background:${j.fate === 'failed' ? '#ef4444' : j.fate ? '#eab308' : j.here ? '#c98500' : '#3987e5'}"></u></div></td></tr>`).join('')}</tbody></table></div>`;
   const kept = last.jobs.filter(j => j.here), why = new Map();
   for (const j of kept) { const w = why.get(j.code) ?? {n: 0, time: 0, example: j.kept}; w.n++; w.time += j.end - j.start; why.set(j.code, w); }
   const whys = [...why].sort((a, b) => b[1].n - a[1].n), mostWhy = Math.max(1, ...whys.map(w => w[1].n));
@@ -197,28 +205,60 @@ function alertsPage() {
   return `<div class="pad">${list.slice(0, 200).map(a => `<div class="finding" style="--t:var(--${tone[a.tone]})">${ic(icon[a.tone])}<span>${esc(a.text)}</span></div>`).join('')}</div>`;
 }
 
-const WORDS = {err: 'error', warn: 'warn', inf: 'info', ok: 'done', pc: 'here'};
+const WORDS = {err: 'failed', warn: 'redone', inf: 'info', ok: 'done', pc: 'here'};
 function logRows() {
   const out = [...D.events];
   for (const j of D.jobs.values()) {
-    if (j.end == null) out.push({at: j.start, tone: 'inf', source: j.machine, text: `${unitOf(j.title)} started on ${j.gpu ? 'GPU' : 'CPU'} lane ${j.index + 1}`});
-    else out.push({at: j.end, tone: j.failed ? 'err' : 'ok', source: j.machine, text: `${unitOf(j.title)} ${j.failed ? 'failed' : 'compiled'} in ${dur(j.end - j.start)}`, build: j.build});
+    // A failed compile is listed once, below, with all its runs.
+    if (j.fate) continue;
+    if (j.end == null) out.push({at: j.start, tone: 'inf', source: j.machine, text: `${unitOf(j.title)} started on ${laneName(j)}`});
+    else out.push({at: j.end, tone: 'ok', source: j.machine, text: `${unitOf(j.title)} compiled in ${dur(j.end - j.start)}`, build: j.build});
   }
-  for (const j of hereJobs()) out.push({at: j.end, tone: 'pc', source: 'this machine', text: `${unitOf(j.title)} in ${dur(j.end - j.start)}. ${reasonOf(j.code)}: ${j.kept}`});
+  for (const t of D.troubles.values()) out.push({at: t.at, tone: t.fate === 'failed' ? 'err' : 'warn', word: t.fate === 'again' ? 'again' : null, source: t.runs.at(-1)?.machine ?? 'this machine', trouble: t.key, text: `${t.crate}: ${verdict(t)} ${gist(t)}`});
+  for (const j of hereJobs()) if (!j.redo) out.push({at: j.end, tone: 'pc', source: 'this machine', text: `${unitOf(j.title)} in ${dur(j.end - j.start)}. ${reasonOf(j.code)}${j.code === 'probe' ? ', where failing is an answer' : `: ${j.kept}`}`});
   return out.sort((a, b) => b.at - a.at);
 }
+
+/** Everything that is known of a compile that went wrong. */
+function record(t) {
+  const row = (name, value) => `<dt>${name}</dt><dd>${value}</dd>`, none = words => `<span class="missing">${words}</span>`;
+  const part = (title, body) => `<section><h3>${title}</h3>${body}</section>`;
+  const asked = j => j.why != null || j.missing != null || !j.failed;
+  const runs = t.runs.map((j, i) => part(`Run ${i + 1} of ${t.runs.length}: ${esc(j.machine)} · ${laneName(j)} · ${dur(j.end - j.start)} from ${clock(j.start)}`,
+    `<pre>${esc(reasonFor(j))}</pre>${j.lines.length ? `<pre class="mut">${esc(j.lines.join('\n'))}</pre>` : asked(j) ? '<p class="missing">No lines of this run are kept.</p>' : ''}`)).join('');
+  let facts = row('What happened', esc(verdict(t))), said = '';
+  // A run that was given up is no failed compile, so nebula-rustc says nothing of it.
+  if (t.fate !== 'again') {
+    const code = exitOf(t.line?.why) ?? (t.line?.place === 'cluster' ? t.line.exit : null);
+    const here = t.line?.place === 'pc' ? `Yes, done ${dur((t.line.end_ms - t.line.start_ms) / 1000)} after the first try${t.line.exit != null ? ` (exit ${t.line.exit})` : ''}` : t.line ? 'No' : none('Not told yet');
+    facts += row('Exit code', code != null ? `${esc(code)}, from rustc on the agent` : none('None reported: rustc gave no code for it')) + row('Compiled on this machine', here);
+    said = part('What nebula-rustc said', t.line
+      ? `<pre>${esc(readable(t.line.why))}</pre>${exitOf(t.line.why) != null ? '<p class="missing">nebula-rustc keeps the errors, cut short, not all the compiler wrote.</p>' : ''}`
+      : `<p class="missing">${D.compiles.length ? 'Nothing yet.' : 'Nothing: no report was given, and this cluster keeps no notes.'}</p>`);
+  }
+  const body = `<div class="record"><dl>${facts}</dl>${said}${runs || part('Runs', '<p class="missing">No run of it is in the lane history.</p>')}</div>`;
+  return card(esc(t.crate), '<button class="outline" data-close>Close</button>', body, t.fate === 'failed' ? 'failed' : 'redone');
+}
+
 function logPage() {
-  const levels = [['all', 'All'], ['err', 'Errors'], ['pc', 'Kept here'], ['inf', 'Running']];
+  const levels = [['all', 'All'], ['err', 'Failed'], ['warn', 'Run again'], ['pc', 'Kept here'], ['inf', 'Running']];
   const head = `<div class="sticky"><div class="bar header">${levels.map(([k, l]) => `<button data-level="${k}" aria-pressed="${level === k}">${l}</button>`).join('')}<span class="divider"></span><input id="filter" type="search" placeholder="Filter by crate or machine" aria-label="Filter the log" autocomplete="off"></div></div>`;
   let output = '';
-  if (logBuild) {
+  const trouble = D.troubles.get(logTrouble);
+  if (trouble) output = `<div class="pad" data-key="${esc(trouble.key)}">${record(trouble)}</div>`;
+  else if (logBuild) {
     const lines = logLines?.build === logBuild ? logLines.lines : null, label = D.builds.get(logBuild)?.label ?? logBuild;
-    const body = !lines ? '<div class="pad mut">Reading…</div>' : logLines.error ? empty('The output could not be read', logLines.error) : lines.length ? `<div class="log output">${lines.map(l => `<div><span class="mut">${esc(l.title)}</span><span>${esc(l.text)}</span></div>`).join('')}</div>` : '<div class="pad mut">Its jobs wrote no lines.</div>';
-    output = `<div class="pad">${card(`Output of ${esc(label)}`, '<button data-close>Close</button>', body)}</div>`;
+    const forgotten = logLines?.error?.includes('unknown build');
+    const body = !lines ? '<div class="pad mut">Reading…</div>'
+      : logLines.error ? empty('The output cannot be read', forgotten ? 'The cluster no longer remembers this build (it keeps the latest 128 finished ones), so what it wrote is gone.' : logLines.error)
+        : lines.length ? `<div class="log output">${lines.map(l => `<div><span class="mut">${esc(l.title)}</span><span>${esc(l.text)}</span></div>`).join('')}</div>`
+          : '<div class="pad mut">Its jobs wrote no lines.</div>';
+    output = `<div class="pad">${card(`Output of ${esc(label)}`, '<button class="outline" data-close>Close</button>', body)}</div>`;
   }
   const needle = filter.toLowerCase();
   const rows = logRows().filter(r => (level === 'all' || r.tone === level) && (!needle || `${r.text} ${r.source}`.toLowerCase().includes(needle))).slice(0, 600);
-  const list = rows.length ? `<div class="log">${rows.map(r => `<div class="t-${r.tone}"${r.build ? ` data-build="${esc(r.build)}"` : ''}><span class="mut">${clock(r.at)}</span><span class="tone">${WORDS[r.tone]}</span><span class="mut">${esc(r.source)}</span><span>${esc(r.text)}</span></div>`).join('')}</div>` : empty('Nothing to show', 'What starts, finishes and fails is listed here, newest first.');
+  const list = rows.length ? `<div class="log">${rows.map(r => `<div class="t-${r.tone}"${r.trouble ? ` data-trouble="${esc(r.trouble)}"` : r.build ? ` data-build="${esc(r.build)}"` : ''}><span class="mut">${clock(r.at)}</span><span class="tone">${r.word ?? WORDS[r.tone]}</span><span class="mut">${esc(r.source)}</span><span>${esc(r.text)}</span></div>`).join('')}</div>`
+    : empty('Nothing to show', 'What starts, finishes and fails is listed here, newest first.');
   return head + output + list;
 }
 
@@ -291,13 +331,17 @@ function tooltip() {
   if (canvas?.nodeName === 'CANVAS') canvas.style.cursor = hit?.bar || hit?.strip ? 'pointer' : 'default';
   const lines = hit ? tipOf(hit, hit.at) : null;
   if (!lines) { tip.hidden = true; tipped = ''; return; }
-  const html = `<b>${esc(lines[0])}</b>${lines.slice(1).map(l => `<span>${esc(l)}</span>`).join('')}`;
+  const html = `<b>${esc(lines[0])}</b>${lines.slice(1).map(l => typeof l === 'string' ? `<span>${esc(l)}</span>` : `<span class="why ${l.tone ?? ''}">${esc(l.why)}</span>`).join('')}`;
   if (html !== tipped) tip.innerHTML = tipped = html;
   tip.hidden = false;
   tip.style.left = Math.max(6, Math.min(pointer.clientX + 14, innerWidth - tip.offsetWidth - 6)) + 'px';
   tip.style.top = Math.max(6, pointer.clientY + 18 + tip.offsetHeight > innerHeight ? pointer.clientY - tip.offsetHeight - 10 : pointer.clientY + 18) + 'px';
 }
 
+function openTrouble(key) {
+  logTrouble = key; logBuild = null;
+  if (tab !== 'log') go('log'); else $('#view').scrollTop = 0;
+}
 function go(to) {
   tab = to;
   history.replaceState(null, '', '#' + tab);
@@ -306,20 +350,22 @@ function go(to) {
 addEventListener('click', e => {
   const canvas = e.target.closest('canvas');
   if (canvas) {
-    const hit = hitAt(canvas, e.clientX, e.clientY);
-    if (hit && pressLane(hit)) render();
+    const hit = hitAt(canvas, e.clientX, e.clientY), pressed = hit && pressLane(hit);
+    if (pressed?.trouble) openTrouble(pressed.trouble);
+    if (pressed) render();
     return;
   }
-  const el = e.target.closest('[data-tab],[data-span],[data-pick],[data-panel],[data-build],[data-zoom],[data-level],[data-close]');
+  const el = e.target.closest('[data-tab],[data-span],[data-pick],[data-panel],[data-trouble],[data-build],[data-zoom],[data-level],[data-close]');
   if (!el) return;
   const d = el.dataset;
   if (d.tab) go(d.tab);
   else if (d.span) choose(+d.span);
   else if (d.pick !== undefined) L.picked = L.picked === d.pick ? null : d.pick;
   else if (d.panel !== undefined) L.closed.has(d.panel) ? L.closed.delete(d.panel) : L.closed.add(d.panel);
-  else if (d.level) level = d.level;
-  else if (d.close !== undefined) logBuild = null;
-  else if (d.build !== undefined) { logBuild = d.build; if (tab !== 'log') go('log'); }
+  else if (d.level) { level = d.level; logBuild = logTrouble = null; }
+  else if (d.close !== undefined) logBuild = logTrouble = null;
+  else if (d.trouble !== undefined) openTrouble(d.trouble);
+  else if (d.build !== undefined) { logBuild = d.build; logTrouble = null; if (tab !== 'log') go('log'); else $('#view').scrollTop = 0; }
   else if (d.zoom) {
     const [start, end] = d.zoom.split(',').map(Number), to = end || now(), span = Math.max(15, (to - start) * 1.08);
     // A running build is followed; one that ended is held still.

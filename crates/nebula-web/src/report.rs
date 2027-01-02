@@ -1,6 +1,7 @@
 //! `nebula-rustc` can write a JSON line for each compile, with where it ran
-//! (`NEBULA_RUSTC_REPORT`). The cluster never hears of a compile that stayed on
-//! the machine that asked, so this file is the only way to show those.
+//! (`NEBULA_RUSTC_REPORT`). It also tells the cluster of those that ran on no
+//! agent, or failed on one; the file adds them for a cluster that does not keep
+//! them yet.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
@@ -10,8 +11,9 @@ use crate::collect::{lock, Shared};
 
 /// The most bytes read in one pass.
 const PASS: u64 = 1 << 20;
-const FIELDS: [&str; 9] = [
-    "crate", "package", "version", "place", "machine", "code", "why", "start_ms", "end_ms",
+const FIELDS: [&str; 11] = [
+    "crate", "package", "version", "place", "machine", "code", "why", "start_ms", "end_ms", "exit",
+    "host",
 ];
 
 /// The complete lines of `path` after `offset`, and the offset to read from
@@ -63,5 +65,22 @@ pub async fn tail(path: PathBuf, state: Shared) {
             }
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_report_gives_complete_lines_and_only_its_fields() {
+        let path = std::env::temp_dir().join(format!("nebula-web-{}", std::process::id()));
+        std::fs::write(&path, "{\"crate\":\"a\",\"secret\":1}\n{\"crate\":").unwrap();
+        let (lines, next) = read(&path, 0);
+        assert_eq!(lines, [serde_json::json!({"crate": "a"})]);
+        std::fs::write(&path, "{\"crate\":\"b\"}\n").unwrap();
+        let (lines, _) = read(&path, next + 100);
+        assert_eq!(lines, [serde_json::json!({"crate": "b"})]);
+        std::fs::remove_file(path).unwrap();
     }
 }
