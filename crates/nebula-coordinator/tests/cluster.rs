@@ -82,6 +82,10 @@ async fn followers_redirect_and_without_quorum_nothing_is_taken() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    #[expect(
+        clippy::needless_collect,
+        reason = "stopping a node removes it from the map"
+    )]
     for id in group.peers.keys().copied().collect::<Vec<_>>() {
         if id != leader {
             group.stop(id).await;

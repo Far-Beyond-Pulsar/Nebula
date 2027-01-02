@@ -134,6 +134,10 @@ impl Group {
     }
 
     pub async fn end(mut self) {
+        #[expect(
+            clippy::needless_collect,
+            reason = "stopping a node removes it from the map"
+        )]
         for id in self.nodes.keys().copied().collect::<Vec<_>>() {
             self.stop(id).await;
         }

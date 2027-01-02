@@ -746,6 +746,7 @@ impl Scheduler {
                     self.departed.remove(&oldest);
                 }
             }
+            #[expect(clippy::needless_collect, reason = "requeueing changes all of `self`")]
             for key in agent.leases.iter().copied().collect::<Vec<_>>() {
                 match self.leases.get(&key) {
                     Some(held) if held.finished => {}

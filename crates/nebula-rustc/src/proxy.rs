@@ -116,6 +116,10 @@ impl Proxy {
         let known = self.state().known.clone();
         let password = Some(self.settings.password.as_str());
         let views: Vec<Vec<Node>> = std::thread::scope(|scope| {
+            #[expect(
+                clippy::needless_collect,
+                reason = "every node is asked before the first answer is waited for"
+            )]
             let asked: Vec<_> = known
                 .iter()
                 .map(|addr| {

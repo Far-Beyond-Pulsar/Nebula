@@ -98,7 +98,7 @@ fn main() {
     let var = |name: &str| std::env::var(name).ok();
     let number =
         |name: &str, default: u64| var(name).and_then(|v| v.parse().ok()).unwrap_or(default);
-    let seeds: Vec<String> = var("NEBULA_CACHE_NODES")
+    let mut known: BTreeSet<String> = var("NEBULA_CACHE_NODES")
         .unwrap_or_else(|| "127.0.0.1:7000,127.0.0.1:7001,127.0.0.1:7002".into())
         .split(',')
         .map(str::to_owned)
@@ -114,7 +114,6 @@ fn main() {
     ));
 
     let mut watch = Watch::default();
-    let mut known: BTreeSet<String> = seeds.into_iter().collect();
     loop {
         let views: Vec<(String, Vec<Node>)> = known
             .iter()
