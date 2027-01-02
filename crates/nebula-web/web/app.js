@@ -65,7 +65,7 @@ function node(g) {
 function failedTile() {
   const count = fate => [...D.troubles.values()].filter(t => t.fate === fate).length;
   const failed = count('failed'), redone = count('redone'), again = count('again');
-  const more = [redone && `${redone} more failed on the cluster, then compiled here`, again && `${again} given up and run again`].filter(Boolean).join(' · ');
+  const more = [redone && `${redone} more failed on the cluster, then compiled here`, again && `${again} failed or given up, then run again`].filter(Boolean).join(' · ');
   return tile('Failed', failed, more ? `<span class="warn">${more}</span>` : 'compiles', failed ? 'bad' : '');
 }
 
@@ -215,7 +215,7 @@ function logRows() {
     if (j.end == null) out.push({at: j.start, tone: 'inf', source: j.machine, text: `${unitOf(j.title)} started on ${laneName(j)}`});
     else out.push({at: j.end, tone: 'ok', source: j.machine, text: `${unitOf(j.title)} compiled in ${dur(j.end - j.start)}`, build: j.build});
   }
-  for (const t of D.troubles.values()) out.push({at: t.at, tone: t.fate === 'failed' ? 'err' : 'warn', word: t.fate === 'again' ? 'again' : null, source: t.runs.at(-1)?.machine ?? 'this machine', trouble: t.key, text: `${t.crate}: ${verdict(t)} ${gist(t)}`});
+  for (const t of D.troubles.values()) out.push({at: t.at, tone: t.fate === 'failed' ? 'err' : 'warn', word: t.fate === 'again' ? 'again' : null, source: t.runs.at(-1)?.machine ?? (t.builds ? 'cluster' : 'this machine'), trouble: t.key, text: `${t.crate}: ${verdict(t)} ${gist(t)}`});
   for (const j of cachedJobs()) out.push({at: j.end, tone: 'ok', source: 'cache', text: `${unitOf(j.title)} came from the cache`, build: j.build});
   for (const j of hereJobs()) if (!j.redo) out.push({at: j.end, tone: 'pc', source: 'this machine', text: `${unitOf(j.title)} in ${dur(j.end - j.start)}. ${reasonOf(j.code)}${j.code === 'probe' ? ', where failing is an answer' : `: ${j.kept}`}`});
   return out.sort((a, b) => b.at - a.at);
@@ -230,7 +230,8 @@ function record(t) {
     `<pre>${esc(reasonFor(j))}</pre>${j.lines.length ? `<pre class="mut">${esc(j.lines.join('\n'))}</pre>` : asked(j) ? '<p class="missing">No lines of this run are kept.</p>' : ''}`)).join('');
   let facts = row('What happened', esc(verdict(t))), said = '';
   // A run that was given up is no failed compile, so nebula-rustc says nothing of it.
-  if (t.fate !== 'again') {
+  if (t.builds) said = part('What nebula-rustc said', `<pre>${esc(readable(t.line.why))}</pre>`);
+  else if (t.fate !== 'again') {
     const code = exitOf(t.line?.why) ?? (t.line?.place === 'cluster' ? t.line.exit : null);
     const here = t.line?.place === 'pc' ? `Yes, done ${dur((t.line.end_ms - t.line.start_ms) / 1000)} after the first try${t.line.exit != null ? ` (exit ${t.line.exit})` : ''}` : t.line ? 'No' : none('Not told yet');
     facts += row('Exit code', code != null ? `${esc(code)}, from rustc on the agent` : none('None reported: rustc gave no code for it')) + row('Compiled on this machine', here);

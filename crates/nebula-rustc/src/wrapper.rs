@@ -9,6 +9,8 @@ use std::process::Command;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
+use nebula_proto::BuildId;
+
 use crate::args::Invocation;
 use crate::config::Config;
 use crate::decide::{big_enough, decide, Local};
@@ -242,6 +244,8 @@ struct Done {
     manifest: Manifest,
     answer: Answer,
     machine: Option<String>,
+    /// The tries that failed before one compiled it: each build, and why.
+    failed: Vec<(BuildId, String)>,
 }
 
 fn send(config: &Config, call: &Call) -> Result<Done, Here> {
@@ -296,13 +300,16 @@ fn send(config: &Config, call: &Call) -> Result<Done, Here> {
     // A failure may be one agent's, or a moment without a leader: try again
     // before this machine does the work.
     let mut last = here("cluster")("not tried".into());
+    let mut failed = Vec::new();
     for attempt in 1..=config.tries {
-        match remote::compile(config, &title, &gathered) {
+        let build = BuildId::new();
+        match remote::compile(config, &title, &gathered, build) {
             Ok((answer, machine)) if answer.code == 0 => {
                 return Ok(Done {
                     manifest: gathered.manifest.clone(),
                     answer,
                     machine,
+                    failed,
                 });
             }
             Ok((answer, machine)) => {
@@ -326,6 +333,7 @@ fn send(config: &Config, call: &Call) -> Result<Done, Here> {
             }
             Err(error) => last = here("cluster")(error.to_string()),
         }
+        failed.push((build, last.why.clone()));
         if attempt < config.tries {
             log::line(
                 config.log.as_deref(),
@@ -498,17 +506,24 @@ pub fn run(config: &Config, call: &Call) -> i32 {
         return code;
     }
     let why = match send(config, call) {
-        Ok(done) => match write_outputs(&done.manifest, &done.answer) {
-            Ok(()) => {
-                log::line(log, &format!("{name}: compiled on the cluster"));
-                report::cluster(config, &name, started, done.machine.as_deref());
-                // The outputs are in place before cargo reads that they are.
-                let _ = io::stdout().write_all(&done.answer.stdout);
-                let _ = io::stderr().write_all(&done.answer.stderr);
-                return 0;
+        Ok(done) => {
+            // Without this a viewer shows the builds that failed as compiles
+            // that never succeeded.
+            if !done.failed.is_empty() {
+                report::retried(config, &name, started, &done.failed);
             }
-            Err(error) => here("io")(error.to_string()),
-        },
+            match write_outputs(&done.manifest, &done.answer) {
+                Ok(()) => {
+                    log::line(log, &format!("{name}: compiled on the cluster"));
+                    report::cluster(config, &name, started, done.machine.as_deref());
+                    // The outputs are in place before cargo reads that they are.
+                    let _ = io::stdout().write_all(&done.answer.stdout);
+                    let _ = io::stderr().write_all(&done.answer.stderr);
+                    return 0;
+                }
+                Err(error) => here("io")(error.to_string()),
+            }
+        }
         Err(why) => why,
     };
     if why.code == "compile-error" {

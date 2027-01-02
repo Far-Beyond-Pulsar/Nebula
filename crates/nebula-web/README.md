@@ -48,9 +48,10 @@ Build lanes opens on 30 minutes. Ctrl with the scroll wheel, or a pinch on a tra
 pointer. Click the graph above the lanes to zoom to that time, a pale bar to zoom to its jobs, any other bar to point
 its build out, and a build under Overview to see it in the lanes.
 
-A red bar is a compile that failed. An amber one failed on an agent and was then compiled on this machine, or is a
-job that its agent gave up and the cluster ran again. Click either for the reason, what `nebula-rustc` said, and what
-is missing when there is none. A cluster forgets finished builds, so the program asks why as soon as a run fails.
+A red bar is a compile that failed. An amber one was run again and is no failure: its agent gave the job up, or it
+failed and `nebula-rustc` sent it to the cluster again, which compiled it, or it failed on an agent and was then
+compiled on this machine. Click either for the reason, what `nebula-rustc` said, and what is missing when there is
+none. A cluster forgets finished builds, so the program asks why as soon as a run fails.
 
 The lanes come from the cluster's lane history, so a page opened during a build shows what ran before. Compiles that
 stayed on the machine cargo runs on come from the notes `nebula-rustc` sends the cluster. The program keeps up to
