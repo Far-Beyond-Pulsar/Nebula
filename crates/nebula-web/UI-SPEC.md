@@ -166,7 +166,7 @@ a new one.
     else amber), the reason (mono, at most 700 characters) and "Click for everything about it." Keep the step the editor
     knows.
   - Shared: "12 jobs on place", the 12 longest as "name · 6.5 s", each followed by " · failed", " · failed, then compiled
-    here" or " · given up, run again" where so, "and 4 more", "Click to zoom in."
+    here", " · given up, run again" or " · failed, sent again" where so, "and 4 more", "Click to zoom in."
 
 ### Numbers
 
@@ -182,8 +182,11 @@ all of it. The page's code is `src/collect.rs` and `web/data.js`.
    job (`Monitor::events`): the run that began at its `start_ns` is the one. Keep the last 40 log lines and the text of
    `Finished(Failed)`. A line starting "giving the job up: " means "The agent gave it up: …". With no reason, say which
    case it is (the five messages in `collect.rs`). Ask at once: a cluster keeps only its latest 128 finished builds.
-2. **Given up is not failed.** When the same job has a later run, its earlier failed runs are amber: "given up and run
-   again".
+2. **Given up, or sent again, is not failed.** When the same job has a later run, its earlier failed runs are amber:
+   "given up and run again". A note with code `retried` means that `nebula-rustc` sent a compile again after a try had
+   failed, and the cluster then compiled it. Its last line, "Failed builds: <id> <id>", names the builds of those tries:
+   every run of them is amber, never red, whatever the note's times. The text before that line is why the first try
+   failed. A run that failed in a build no such note names stays red unless another rule makes it amber.
 3. **What `nebula-rustc` said** (why a compile stayed here, its exit code, whether it was then built here):
    `Client::notes(after)`, for which `Monitor` needs a `notes` method. Use a connection of its own and ask less often
    (2 s to 60 s) when it fails, because an older cluster closes it. A note with code `failed-there`, `compile-error` or
@@ -213,7 +216,7 @@ on the right.
 | Compiles done | cluster and cache compiles of the latest build | "14 of them from the cache", "on the cluster since 00:24:27" or "none seen yet" |
 | Per minute | cluster jobs ended in the last 60 s | "finished in the last 60 s" |
 | Kept on this machine | those of the latest build, or "not known" (14 px italic quiet) | "in this build", or that `nebula-rustc` told nothing |
-| Failed | failed compiles; red, in a red border, when any | "1 more failed on the cluster, then compiled here · 2 given up and run again" (amber), or "compiles" |
+| Failed | failed compiles; red, in a red border, when any | "1 more failed on the cluster, then compiled here · 2 failed or given up, then run again" (amber), or "compiles" |
 | Build time | the latest build's, or "–" | "and counting", "ended 00:31:02" or "no build yet" |
 
 **Compiling now** (note "17 on the cluster"): the running compiles, oldest first, in columns at least 190 px wide, 6 px
@@ -273,10 +276,10 @@ The same list of `chrome::finding`, with 12 px around and between them (today th
 
 - "rodio failed on windows-1: error[E0463]: mismatched types", one per failed compile, up to 100, with the first line of
   the reason.
-- "1 compile failed on the cluster and was then compiled on this machine. The Log says why." and "2 jobs were given up by
-  an agent and run again. The Log says why." (warnings).
-- A failed build whose runs are not in the history: "label: 1 of 2 jobs failed. Why is no longer known: the run is not in
-  the lane history."
+- "1 compile failed on the cluster and was then compiled on this machine. The Log says why." and "2 jobs were run again
+  after failing or being given up. The Log says why." (warnings).
+- A failed build whose runs are not in the history, and that was not sent again: "label: 1 of 2 jobs failed. Why is no
+  longer known: the run is not in the lane history."
 
 Keep the editor's alerts for cells and for a missing platform. The tones of `chrome::finding` are darker than the page's;
 changing them changes every panel, so ask first.
@@ -289,7 +292,8 @@ A list of what happened, with a build's output as one part of it.
   machine".
 - Rows newest first, 600 at most, columns 70, 42, 130 px and the rest, every other one `#171717` at 80%: time; the level
   in 9.5 px capitals (failed red, redone and again amber, info blue, done green, here `#c98500`); source (a machine,
-  "cache", "this machine", "cluster"); text (red when failed, amber for warnings).
+  "cache", "this machine", "cluster", which a compile sent again with no run kept has); text (red when failed, amber for
+  warnings).
   - "name started on CPU lane 03"; "name compiled in 6.5 s"; "name came from the cache"; "name in 2.1 s. Too small to be
     worth sending: why" (for a build script's probe, ", where failing is an answer"); for trouble, "name: verdict first
     line of the reason"; "Agent x joined.", "Agent x is no longer listed.", "127.0.0.1:7441 leads now (term 3)."
@@ -299,7 +303,9 @@ A list of what happened, with a build's output as one part of it.
   done 41 s after the first try (exit 0)", "No" or "Not told yet"); "What nebula-rustc said" (its text, and for a compile
   error "nebula-rustc keeps the errors, cut short, not all the compiler wrote."); then each run, "Run 1 of 3: windows-1 ·
   CPU lane 02 · 6.5 s from 00:28:40", with its reason and its lines ("No lines of this run are kept."). A given-up job
-  has only what happened and its runs.
+  has only what happened and its runs. A compile sent again says "A try of it failed on the cluster and was sent again.
+  It compiled after that." (or "2 tries of it failed on the cluster and were sent again. …"), then "What nebula-rustc
+  said" and its runs.
 - **Output** ("Output of x"): "Reading…"; the lines (200 px job title, text); "Its jobs wrote no lines."; or "The output
   cannot be read" and "The cluster no longer remembers this build (it keeps the latest 128 finished ones), so what it
   wrote is gone."

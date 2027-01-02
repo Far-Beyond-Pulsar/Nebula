@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use nebula_client::{Client, Keys};
 use nebula_proto::wire::{CompileNote, JobState, Requirements, Submission, Verdict};
-use nebula_proto::{BlobId, BuildId, EventKind, Graph, JobSpec, LaneKind};
+use nebula_proto::{BlobId, BuildId, EventKind, Graph, JobSpec, LaneKind, Outcome};
 use tokio::task::JoinSet;
 use tokio::time::{timeout, timeout_at, Instant};
 
@@ -126,7 +126,12 @@ async fn wait(client: &Client, config: &Config, build: BuildId) -> Result<Option
 /// An answer and the machine that gave it.
 type Compiled = (Answer, Option<String>);
 
-async fn send(config: &Config, title: &str, gathered: &Gathered) -> Result<Compiled, Error> {
+async fn send(
+    config: &Config,
+    title: &str,
+    gathered: &Gathered,
+    build: BuildId,
+) -> Result<Compiled, Error> {
     let key = config.submit_key.clone().ok_or("no NEBULA_SUBMIT_KEY")?;
     let keys = Keys {
         submit: Some(key),
@@ -163,7 +168,6 @@ async fn send(config: &Config, title: &str, gathered: &Gathered) -> Result<Compi
     let mut job = JobSpec::new(title, builder_ref().id, LaneKind::Cpu);
     job.version = BUILDER_VERSION;
     let job = graph.add(job)?;
-    let build = BuildId::new();
     client
         .submit(&Submission {
             build,
@@ -187,6 +191,10 @@ async fn send(config: &Config, title: &str, gathered: &Gathered) -> Result<Compi
             output: Some(output),
             outcome,
         }) if outcome.is_success() => *output,
+        Some(JobState::Done {
+            outcome: Outcome::Failed(why),
+            ..
+        }) => return Err(format!("the job failed: {why}").into()),
         other => return Err(format!("the job did not succeed: {other:?}").into()),
     };
     let machine = ran_on.and_then(|m| status.machines.get(m).cloned());
@@ -220,12 +228,17 @@ pub fn note(config: &Config, note: CompileNote) {
     });
 }
 
-/// Run `gathered` on the cluster.
-pub fn compile(config: &Config, title: &str, gathered: &Gathered) -> Result<Compiled, Error> {
+/// Run `gathered` on the cluster, as the build `build`.
+pub fn compile(
+    config: &Config,
+    title: &str,
+    gathered: &Gathered,
+    build: BuildId,
+) -> Result<Compiled, Error> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(send(config, title, gathered))
+        .block_on(send(config, title, gathered, build))
 }
 
 #[cfg(test)]

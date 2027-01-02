@@ -312,7 +312,7 @@ function tipOf(hit, at) {
     return [`${clock(when)} · ${ago(t - when)}`, `${count(D.jobs.values())} lanes busy on the cluster`, `${count(hereJobs())} compiles on this machine`, 'Click to zoom in.'];
   }
   const b = hit.bar, took = j => j.cached && !j.timed ? 'from cache' : dur((j.end ?? t) - j.start);
-  const marked = j => ({failed: ' · failed', redone: ' · failed, then compiled here', again: ' · given up, run again'})[j.fate] ?? '';
+  const marked = j => ({failed: ' · failed', redone: ' · failed, then compiled here', again: D.troubles.get(j.trouble)?.builds ? ' · failed, sent again' : ' · given up, run again'})[j.fate] ?? '';
   if (b.jobs.length === 1) {
     const j = b.jobs[0], lines = [j.title];
     if (!j.here && (j.label || j.title) !== j.title) lines.push(`Build: ${j.label}`);

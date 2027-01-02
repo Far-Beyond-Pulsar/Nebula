@@ -107,6 +107,9 @@ pub struct Ask {
     tries: u8,
 }
 
+/// Names one compile line.
+type CompileKey = (String, u64, u64, String);
+
 /// Names one run: the cluster tells of it again when it changes.
 pub type RunKey = (String, u32, String, bool, u32, u64);
 
@@ -139,7 +142,7 @@ pub struct State {
     pub compiles: VecDeque<Compile>,
     /// The crate and times of each compile kept, so that one told both by the
     /// report and by the cluster is shown once.
-    compile_keys: BTreeSet<(String, u64, u64)>,
+    compile_keys: BTreeSet<CompileKey>,
     asks: VecDeque<Ask>,
     /// The builds that had a run on a lane.
     ran: BTreeSet<String>,
@@ -356,12 +359,15 @@ fn line(event: &Event, titles: &[String]) -> Option<LogLine> {
     })
 }
 
-/// The crate and times of a compile line.
-fn compile_key(line: &serde_json::Value) -> Option<(String, u64, u64)> {
+/// The crate, times and code of a compile line. A compile that was sent again
+/// has a note of its own beside its line, which can end in the same
+/// millisecond.
+fn compile_key(line: &serde_json::Value) -> Option<CompileKey> {
     Some((
         line["crate"].as_str()?.to_owned(),
         line["start_ms"].as_u64()?,
         line["end_ms"].as_u64()?,
+        line["code"].as_str().unwrap_or_default().to_owned(),
     ))
 }
 
@@ -732,8 +738,16 @@ mod tests {
             end_ms: 2,
         };
         state.note(note.clone());
-        state.note(note);
+        state.note(note.clone());
         assert_eq!(state.compiles.len(), 1, "one compile, told twice");
         assert_eq!(state.compiles[0].line["exit"], 0);
+
+        // Said to have been sent again, in the same millisecond as its line:
+        // both are kept.
+        state.note(CompileNote {
+            code: "retried".into(),
+            ..note
+        });
+        assert_eq!(state.compiles.len(), 2);
     }
 }

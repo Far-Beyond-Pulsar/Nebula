@@ -187,12 +187,17 @@ function readable(why) {
 const exitOf = why => why?.match(/exited with (-?\d+)/)?.[1];
 const firstLine = text => (text ?? '').split('\n').find(l => l.trim()) ?? '';
 
+/** How a note on a compile that was sent again ends: the builds of the tries
+ * that failed. */
+const SENT = /\nFailed builds: ([0-9a-f -]+)$/;
+
 /** The compiles that went wrong on the cluster: each with the runs it was tried
  * in and what nebula-rustc said of it. Also marks each run with its fate:
- * 'again' (given up, and the cluster ran the job again), 'redone' (failed there,
- * then compiled on this machine) or 'failed'. */
+ * 'again' (given up and run again by the cluster, or failed and sent again by
+ * nebula-rustc, which then compiled it), 'redone' (failed there, then compiled
+ * on this machine) or 'failed'. */
 function judge() {
-  const told = new Map(), troubles = new Map(), tries = new Map();
+  const told = new Map(), troubles = new Map(), tries = new Map(), sent = new Map();
   const of = c => {
     const key = `${c.crate}/${c.start_ms}`;
     let t = troubles.get(key);
@@ -200,6 +205,12 @@ function judge() {
     return t;
   };
   for (const c of D.compiles) {
+    const failed = c.code === 'retried' && c.why.match(SENT);
+    if (failed) {
+      const t = {key: `sent/${c.crate}/${c.start_ms}`, crate: c.crate, line: {...c, why: c.why.slice(0, failed.index)}, runs: [], builds: failed[1].split(' '), fate: 'again', at: c.end_ms / 1000};
+      troubles.set(t.key, t);
+      for (const build of t.builds) sent.set(build, t);
+    }
     if (!FAILED_THERE.has(c.code)) continue;
     if (!told.has(c.crate)) told.set(c.crate, []);
     told.get(c.crate).push(c);
@@ -207,6 +218,9 @@ function judge() {
   }
   for (const j of D.jobs.values()) {
     j.fate = null; j.line = null; j.trouble = null;
+    // Every run of a build that was sent again is of a try that failed.
+    const t = sent.get(j.build);
+    if (t) { t.runs.push(j); j.line = t.line; j.fate = t.fate; j.trouble = t.key; continue; }
     const job = `${j.build}/${j.job}`;
     if (!tries.has(job)) tries.set(job, []);
     tries.get(job).push(j);
@@ -232,11 +246,14 @@ function judge() {
     t.runs.push(j);
     j.line = line; j.fate = t.fate; j.trouble = t.key;
   }
+  // The runs come in no order of time.
+  for (const t of troubles.values()) t.runs.sort((a, b) => a.start - b.start);
   D.troubles = new Map([...troubles].sort((a, b) => b[1].at - a[1].at));
 }
 
 /** What became of a compile that went wrong, in a sentence. */
 function verdict(t) {
+  if (t.builds) return `${t.builds.length > 1 ? `${t.builds.length} tries of it failed on the cluster and were` : 'A try of it failed on the cluster and was'} sent again. It compiled after that.`;
   if (t.fate === 'again') {
     const then = t.last.end == null ? 'It is running again.' : t.last.failed ? 'The run after that failed.' : 'It compiled after that.';
     return `${t.runs.length > 1 ? `${t.runs.length} runs of it were` : 'A run of it was'} given up and run again. ${then}`;
@@ -312,10 +329,11 @@ function alerts() {
   D.gone.forEach(n => add('err', `Agent ${n} is lost: the cluster no longer lists it.`));
   const troubles = [...D.troubles.values()], redone = troubles.filter(t => t.fate === 'redone').length, again = troubles.filter(t => t.fate === 'again').length;
   if (redone) add('warn', `${redone} compile${redone > 1 ? 's' : ''} failed on the cluster and ${redone > 1 ? 'were' : 'was'} then compiled on this machine. The Log says why.`);
-  if (again) add('warn', `${again} job${again > 1 ? 's were' : ' was'} given up by an agent and run again. The Log says why.`);
+  if (again) add('warn', `${again} job${again > 1 ? 's were' : ' was'} run again after failing or being given up. The Log says why.`);
   for (const t of troubles.filter(t => t.fate === 'failed').slice(0, 100)) add('err', `${t.crate} failed${t.runs[0] ? ` on ${t.runs[0].machine}` : ''}: ${gist(t)}`);
-  // A failed build whose runs are not in the lane history.
-  const seen = new Set([...D.jobs.values()].map(j => j.build));
-  for (const b of D.builds.values()) if (b.failed > 0 && !seen.has(b.id)) add('err', `${b.label}: ${b.failed} of ${b.jobs} jobs failed. Why is no longer known: the run is not in the lane history.`);
+  // A failed build whose runs are not in the lane history, and that was not
+  // sent again.
+  const seen = new Set([...D.jobs.values()].map(j => j.build)), resent = new Set(troubles.flatMap(t => t.builds ?? []));
+  for (const b of D.builds.values()) if (b.failed > 0 && !seen.has(b.id) && !resent.has(b.id)) add('err', `${b.label}: ${b.failed} of ${b.jobs} jobs failed. Why is no longer known: the run is not in the lane history.`);
   return out.sort((a, b) => (a.tone !== 'err') - (b.tone !== 'err'));
 }
