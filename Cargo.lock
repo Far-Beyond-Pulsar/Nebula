@@ -1459,6 +1459,7 @@ dependencies = [
  "clap",
  "nebula-net",
  "nebula-proto",
+ "nebula-web",
  "openraft",
  "serde",
  "thiserror 2.0.18",
@@ -1575,6 +1576,7 @@ dependencies = [
  "nebula-net",
  "nebula-proto",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
@@ -1618,6 +1620,18 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "nebula-web"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "nebula-client",
+ "nebula-proto",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

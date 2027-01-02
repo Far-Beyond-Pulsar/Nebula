@@ -213,6 +213,7 @@ impl Cell {
             events: Vec::new(),
             held_sets: Vec::new(),
             refused: Vec::new(),
+            load: Default::default(),
         };
         if !self.scheduler.heartbeat(now, &beat, &self.state) {
             machine.registered = false;
@@ -370,6 +371,7 @@ fn submission(n: u128, jobs: usize, chained: bool) -> Submission {
         inputs: (0..jobs).map(|i| blob_of(build, i)).collect(),
         graph,
         requirements: Vec::new(),
+        policy: Default::default(),
     }
 }
 

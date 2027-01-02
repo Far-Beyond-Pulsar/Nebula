@@ -21,6 +21,13 @@ use tokio::time::Instant;
 use crate::store::Changes;
 use crate::{jobs, lock, machine, sets, Shared};
 
+/// How long a heartbeat and a registration may take. A registration lists
+/// every blob, and on a machine whose disk and processors are all in use either
+/// can take seconds; giving up early loses the agent for nothing.
+const HEARTBEAT_PATIENCE: Duration = Duration::from_secs(10);
+const REGISTER_PATIENCE: Duration = Duration::from_secs(30);
+/// The longest without a new heartbeat.
+const QUIET: Duration = Duration::from_secs(2);
 /// The most events kept while no leader takes them.
 const MAX_QUEUED: usize = 50_000;
 /// The most events one heartbeat carries.
@@ -187,6 +194,7 @@ fn heartbeat(shared: &Shared, current_set: u64) -> (Request, Sent) {
         events: events.iter().map(|(_, event)| event.clone()).collect(),
         held_sets: sets.held_sets,
         refused: sets.refused,
+        load: lock(&shared.load).clone(),
     };
     let sent = Sent {
         events,
@@ -219,7 +227,7 @@ async fn register(shared: &Arc<Shared>, current_set: u64) -> Result<Response, Er
     };
     shared
         .cluster
-        .call(&Request::Register(Box::new(info)), Duration::from_secs(1))
+        .call(&Request::Register(Box::new(info)), REGISTER_PATIENCE)
         .await
 }
 
@@ -291,7 +299,10 @@ pub(crate) async fn run(shared: Arc<Shared>) {
             }
         }
         let registering = shared.register_needed.load(Ordering::SeqCst);
-        let wanted = flying.is_empty() || (shared.outbox.pending() && flying.len() < MAX_FLYING);
+        // A heartbeat that is long on its way does not keep the next one back.
+        let quiet = last_sent.elapsed() > QUIET;
+        let wanted =
+            flying.is_empty() || ((shared.outbox.pending() || quiet) && flying.len() < MAX_FLYING);
         if wanted && !registering {
             if !shared.outbox.pending() {
                 tokio::select! {
@@ -307,7 +318,7 @@ pub(crate) async fn run(shared: Arc<Shared>) {
             last_sent = Instant::now();
             let shared = shared.clone();
             flying.spawn(async move {
-                let response = shared.cluster.call(&request, Duration::from_secs(1)).await;
+                let response = shared.cluster.call(&request, HEARTBEAT_PATIENCE).await;
                 (sent, response)
             });
         }

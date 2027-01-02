@@ -272,6 +272,7 @@ async fn submit(coordinators: Vec<String>, path: PathBuf, follow: bool) -> Resul
         graph,
         inputs,
         requirements,
+        policy: Default::default(),
     };
     let set = client.submit(&submission).await?;
     println!("build {build}");

@@ -19,9 +19,9 @@ use std::time::Duration;
 
 use nebula_proto::BlobId;
 
-use crate::args::render;
-use crate::gather::plain;
-use crate::manifest::{decode, encode, Answer, Manifest, OutputFile};
+use crate::args::{render, Arg};
+use crate::gather::{linker, plain};
+use crate::manifest::{decode, encode, Answer, InputFile, Manifest, OutputFile};
 use crate::temp::TempDir;
 use crate::toolchain::{resolve, Toolchain};
 
@@ -89,6 +89,103 @@ fn drive(rest: &[u8]) -> Option<(u8, usize)> {
         }
         _ => None,
     }
+}
+
+/// Whether this machine has `path` itself, with every file that was sent from
+/// under it unchanged.
+fn same_here(path: &str, files: &[InputFile]) -> bool {
+    let path = Path::new(path);
+    path.exists()
+        && files
+            .iter()
+            .filter(|file| Path::new(&file.path).starts_with(path))
+            .all(|file| std::fs::read(&file.path).is_ok_and(|b| BlobId::of(&b) == file.blob))
+}
+
+/// Write the caller's path over every path under the work root that an output
+/// kept (a crate's `env!("OUT_DIR")`, say), without moving a byte: a longer or
+/// shorter string would break the file around it. The room the root took is
+/// filled with separators, which a path may repeat: `/w/root/home/a` becomes
+/// `////////home/a`, and `D:\w\root\C\a` becomes `C:\\\\\\\\\a`.
+fn respell(bytes: &mut [u8], root: &str) {
+    let root = root.as_bytes();
+    let windows = root.contains(&b'\\');
+    let mut i = 0;
+    while i + root.len() <= bytes.len() {
+        if !bytes[i..].starts_with(root) {
+            i += 1;
+            continue;
+        }
+        let rest = &bytes[i + root.len()..];
+        if !windows {
+            if rest.first() == Some(&b'/') {
+                bytes[i..i + root.len()].fill(b'/');
+            }
+        } else if let Some((letter, 2)) = drive(rest) {
+            // The root, `\C\`: as many bytes as `C:\` and the root's again.
+            let end = i + root.len() + 3;
+            bytes[i..end].fill(b'\\');
+            bytes[i] = letter;
+            bytes[i + 1] = b':';
+        }
+        i += root.len();
+    }
+}
+
+/// Put a blob where the compiler will look for it. A compiled library, which
+/// is most of the bytes and which nothing writes to, is linked instead of
+/// copied: a linked build reads gigabytes of them for every compile. Anything
+/// else is copied, so that a crate's macro cannot write into the store, and so
+/// is anything named like what this compile writes (`own`).
+///
+/// What is already at `to` is removed, never written into: it may be a link to
+/// the blob itself (one file can be named by two paths, as `a/b` and
+/// `a/c/../b`), and writing there would empty the blob.
+fn place(blob: &Path, to: &Path, own: Option<&str>) -> io::Result<()> {
+    const COMPILED: &[&str] = &[
+        "rlib", "rmeta", "lib", "a", "o", "obj", "dll", "so", "dylib",
+    ];
+    match std::fs::remove_file(to) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let compiled = to
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| COMPILED.contains(&e));
+    let written = own.is_some_and(|own| {
+        to.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains(own))
+    });
+    // A link fails across drives, and past a file's limit of links.
+    if compiled && !written && std::fs::hard_link(blob, to).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(blob, to).map(drop)
+}
+
+/// What the names of this compile's outputs hold: cargo's `extra-filename`.
+fn own_suffix(args: &[Arg]) -> Option<&str> {
+    args.iter().find_map(|arg| match arg {
+        Arg::Text(text) => text
+            .strip_prefix("-C")
+            .unwrap_or(text)
+            .strip_prefix("extra-filename="),
+        _ => None,
+    })
+}
+
+/// Run the compiler below everything else on the machine, the agent that has to
+/// keep telling the cluster it is there included.
+fn yield_to_others(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+        std::os::windows::process::CommandExt::creation_flags(command, BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
 }
 
 /// Say what was being done with which file: "the system cannot find the path"
@@ -193,10 +290,19 @@ fn compile(
         )));
     }
 
+    if let Some(wanted) = &manifest.linker {
+        let found = linker();
+        if *wanted != found {
+            return Err(io::Error::other(format!(
+                "this machine links with {found}, not {wanted}"
+            )));
+        }
+    }
     for dir in &manifest.dirs {
         let dir = under(&root, dir)?;
         at("creating", &dir, std::fs::create_dir_all(&dir))?;
     }
+    let own = own_suffix(&manifest.args);
     let mut given = BTreeSet::new();
     for file in &manifest.files {
         let to = under(&root, &file.path)?;
@@ -204,7 +310,7 @@ fn compile(
             at("creating", parent, std::fs::create_dir_all(parent))?;
         }
         let blob = fetch_blob(file.blob).map_err(io::Error::other)?;
-        at("writing", &to, std::fs::copy(&blob, &to))?;
+        at("writing", &to, place(&blob, &to, own))?;
         given.insert(to);
     }
     log(&format!("{} input files", manifest.files.len()));
@@ -223,9 +329,18 @@ fn compile(
     let mut command = Command::new(&rustc);
     // Ours is given first: where two apply, rustc takes the last, so the
     // caller's own remappings win.
-    command
-        .arg(format!("--remap-path-prefix={root_text}=/"))
-        .args(args);
+    let mut all = vec![format!("--remap-path-prefix={root_text}=/")];
+    all.extend(args);
+    at(
+        "writing the arguments in",
+        temp.path(),
+        crate::args::give(&mut command, all, temp.path()),
+    )?;
+    // A program names its debug file by its whole path otherwise.
+    if cfg!(target_env = "msvc") && manifest.linker.is_some() {
+        command.arg("-Clink-arg=/PDBALTPATH:%_PDB%");
+    }
+    yield_to_others(&mut command);
     let cwd = under(&root, &manifest.cwd)?;
     command.current_dir(&cwd);
     for (name, _) in std::env::vars_os() {
@@ -239,9 +354,14 @@ fn compile(
     for (name, value) in &manifest.env {
         match value {
             Some(value) => {
-                // A value that names something sent here is moved with it.
-                let path = under(&root, value).ok();
-                match path.filter(|p| Path::new(value).is_absolute() && p.exists()) {
+                // A value that names something sent here is moved with it,
+                // unless this machine has the same at the same place: then the
+                // path a crate keeps (`env!("CARGO_MANIFEST_DIR")`) is the one
+                // a compile on the caller's machine would have kept.
+                let path = under(&root, value)
+                    .ok()
+                    .filter(|p| Path::new(value).is_absolute() && p.exists());
+                match path.filter(|_| !same_here(value, &manifest.files)) {
                     Some(path) => command.env(name, path),
                     None => command.env(name, value),
                 }
@@ -280,13 +400,21 @@ fn compile(
             }
         }
         for (path, here) in wanted {
+            // The export table of a library: nothing reads it after the link,
+            // and it names the folder it was made in.
+            if path.ends_with(".exp") {
+                continue;
+            }
             let mut bytes = at("reading", &here, std::fs::read(&here))?;
             if path.ends_with(".d") {
                 bytes = without_root(&bytes, &root_text);
-            } else if contains(&bytes, root_text.as_bytes()) {
-                return Err(io::Error::other(format!(
-                    "{path} holds a path of this machine's work root"
-                )));
+            } else if !path.ends_with(".pdb") {
+                respell(&mut bytes, &root_text);
+                if contains(&bytes, root_text.as_bytes()) {
+                    return Err(io::Error::other(format!(
+                        "{path} holds a path of this machine's work root"
+                    )));
+                }
             }
             files.push(OutputFile { path, bytes });
         }
@@ -327,6 +455,57 @@ mod tests {
         let kept = under(root, r"\\?\C:\t\deps\liba.rmeta").unwrap();
         assert_eq!(kept, Path::new(r"D:\w\root\C\t\deps\liba.rmeta"));
         assert_eq!(under(root, r"C:\a").unwrap(), Path::new(r"D:\w\root\C\a"));
+    }
+
+    #[test]
+    fn a_folder_is_the_same_only_with_the_same_files() {
+        let dir = TempDir::new(&std::env::temp_dir()).unwrap();
+        let file = dir.path().join("a.wgsl");
+        std::fs::write(&file, b"one").unwrap();
+        let sent = [InputFile {
+            path: file.to_str().unwrap().into(),
+            blob: BlobId::of(b"one"),
+            size: 3,
+        }];
+        let folder = dir.path().to_str().unwrap();
+        assert!(same_here(folder, &sent));
+        std::fs::write(&file, b"two").unwrap();
+        assert!(!same_here(folder, &sent));
+        assert!(!same_here("/no/such/folder", &sent));
+    }
+
+    #[test]
+    fn a_kept_path_is_written_back_in_place() {
+        let mut unix = b"x /w/root/home/a y".to_vec();
+        respell(&mut unix, "/w/root");
+        assert_eq!(unix, b"x ////////home/a y");
+        let mut windows = br"x D:\w\root\C\a y".to_vec();
+        respell(&mut windows, r"D:\w\root");
+        assert_eq!(windows, br"x C:\\\\\\\\\\a y");
+    }
+
+    #[test]
+    fn placing_a_blob_never_writes_into_what_is_there() {
+        let dir = TempDir::new(&std::env::temp_dir()).unwrap();
+        let (blob, other) = (dir.path().join("blob"), dir.path().join("other"));
+        std::fs::write(&blob, b"library").unwrap();
+        std::fs::write(&other, b"changed").unwrap();
+        let job = dir.path().join("job");
+        std::fs::create_dir_all(job.join("ws")).unwrap();
+        // One file named by two paths, then another blob over it.
+        let (to, again) = (job.join("a.rlib"), job.join("ws/../a.rlib"));
+        place(&blob, &to, None).unwrap();
+        place(&blob, &again, None).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"library");
+        place(&other, &to, None).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"changed");
+        assert_eq!(std::fs::read(&blob).unwrap(), b"library");
+        assert_eq!(std::fs::read(&other).unwrap(), b"changed");
+        // What the compile writes itself is its own copy.
+        let own = job.join("libb-7f.rlib");
+        place(&blob, &own, Some("-7f")).unwrap();
+        std::fs::write(&own, b"rebuilt").unwrap();
+        assert_eq!(std::fs::read(&blob).unwrap(), b"library");
     }
 
     #[test]

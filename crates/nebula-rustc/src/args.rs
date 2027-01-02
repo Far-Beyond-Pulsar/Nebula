@@ -44,6 +44,8 @@ pub struct Invocation {
     pub test: bool,
     /// `-l` was given.
     pub links_native: bool,
+    /// The folders given with `-L` that are not for dependencies.
+    pub search_dirs: Vec<String>,
     /// `-Z`, `--sysroot` or an `@` file was given.
     pub unusual: bool,
 }
@@ -159,8 +161,16 @@ impl Invocation {
             }
             "-L" => {
                 match value.split_once('=') {
-                    Some((kind, path)) => self.path(&format!("{kind}="), path),
-                    None => self.path("", &value),
+                    Some((kind, path)) => {
+                        if kind != "dependency" {
+                            self.search_dirs.push(path.to_owned());
+                        }
+                        self.path(&format!("{kind}="), path);
+                    }
+                    None => {
+                        self.search_dirs.push(value.clone());
+                        self.path("", &value);
+                    }
                 }
                 return Ok(());
             }
@@ -212,6 +222,38 @@ impl Invocation {
         Ok(())
     }
 
+    /// Whether the compile runs a linker.
+    pub fn links(&self) -> bool {
+        self.test
+            || self.crate_types.is_empty()
+            || self
+                .crate_types
+                .iter()
+                .any(|k| !matches!(k.as_str(), "lib" | "rlib" | "staticlib"))
+    }
+
+    /// Leave out incremental compiling, which needs what the last build left on
+    /// this machine.
+    pub fn without_incremental(&mut self) {
+        let incremental = |text: &str| text.starts_with("incremental=");
+        let mut kept: Vec<Arg> = Vec::with_capacity(self.args.len());
+        for arg in std::mem::take(&mut self.args) {
+            match &arg {
+                Arg::Text(value) if incremental(value) => {
+                    if matches!(kept.last(), Some(Arg::Text(flag)) if flag == "-C" || flag == "--codegen")
+                    {
+                        kept.pop();
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            kept.push(arg);
+        }
+        self.args = kept;
+        self.codegen.retain(|option| !incremental(option));
+    }
+
     /// The value of the `-C` option `name`, if it was given.
     pub fn codegen_option(&self, name: &str) -> Option<&str> {
         self.codegen.iter().rev().find_map(|option| {
@@ -230,6 +272,29 @@ pub fn render(args: &[Arg], mut path: impl FnMut(&str) -> String) -> Vec<String>
             Arg::Remap { from, to } => format!("{}={to}", path(from)),
         })
         .collect()
+}
+
+/// Windows takes no command line of more than 32,767 characters.
+const LONGEST_COMMAND_LINE: usize = 30_000;
+
+/// Give `command`, which runs rustc, the arguments `args`: through a file in
+/// `scratch` (`@file`, a line for each) when the line would be too long.
+pub fn give(
+    command: &mut std::process::Command,
+    args: Vec<String>,
+    scratch: &std::path::Path,
+) -> std::io::Result<()> {
+    let length: usize = args.iter().map(|a| a.len() + 3).sum();
+    if length < LONGEST_COMMAND_LINE || args.iter().any(|a| a.contains(['\n', '\r'])) {
+        command.args(args);
+        return Ok(());
+    }
+    let file = scratch.join("arguments");
+    std::fs::write(&file, args.join("\n"))?;
+    let mut arg = std::ffi::OsString::from("@");
+    arg.push(file);
+    command.arg(arg);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -283,6 +348,16 @@ mod tests {
     }
 
     #[test]
+    fn incremental_is_left_out() {
+        let mut i = Invocation::parse(&words(
+            "a.rs -C incremental=/i -Cincremental=/j -C opt-level=3",
+        ))
+        .unwrap();
+        i.without_incremental();
+        assert_eq!(render(&i.args, str::to_owned), words("a.rs -C opt-level=3"));
+    }
+
+    #[test]
     fn queries_and_unknown_arguments_are_told_apart() {
         for line in ["-vV", "--print=cfg", "--print sysroot", "-V"] {
             assert!(Invocation::parse(&words(line)).unwrap().query, "{line}");
@@ -291,5 +366,27 @@ mod tests {
         assert!(Invocation::parse(&words("a.rs b.rs")).is_err());
         assert!(Invocation::parse(&words("--crate-name")).is_err());
         assert!(Invocation::parse(&words("@args")).unwrap().unusual);
+    }
+}
+
+#[cfg(test)]
+mod give_tests {
+    #[test]
+    fn a_long_command_line_goes_through_a_file() {
+        let dir = std::env::temp_dir().join(format!("nebula-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let given = |args: Vec<String>| {
+            let mut command = std::process::Command::new("rustc");
+            super::give(&mut command, args, &dir).unwrap();
+            command.get_args().map(|a| a.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(given(vec!["a".into(), "b".into()]).len(), 2);
+        let long: Vec<String> = (0..2_000).map(|n| format!("--cfg=feature_{n}")).collect();
+        let passed = given(long.clone());
+        assert_eq!(passed.len(), 1);
+        assert!(passed[0].to_str().unwrap().starts_with('@'));
+        let written = std::fs::read_to_string(dir.join("arguments")).unwrap();
+        assert_eq!(written.lines().collect::<Vec<_>>(), long);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

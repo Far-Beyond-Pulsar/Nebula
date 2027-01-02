@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
 
 use nebula_proto::wire::{
-    AgentInfo, AgentStatus, CheckAnswer, Gpu, Heartbeat, JobResult, Lease, Location, Orders,
-    RefusedPlugin, Requirements, Running, Verdict,
+    AgentInfo, AgentStatus, CheckAnswer, Gpu, Heartbeat, JobResult, Lease, Location, MachineLoad,
+    Orders, RefusedPlugin, Requirements, Running, Verdict,
 };
 use nebula_proto::{
     BlobId, BuildId, BuilderInfo, BuilderRef, JobId, JobSpec, LaneKind, Outcome, PluginEntry,
@@ -80,6 +80,7 @@ struct Agent {
     info: AgentInfo,
     blobs: HashSet<BlobId>,
     free_memory: u64,
+    load: MachineLoad,
     paused: bool,
     ready_set: u64,
     held_sets: Vec<u64>,
@@ -275,6 +276,8 @@ struct Class {
     memory: u64,
     video: u64,
     gpu: Option<String>,
+    only: Vec<String>,
+    never: Vec<String>,
 }
 
 /// A piece of work to answer [`Scheduler::check`] about.
@@ -316,6 +319,7 @@ fn status_of(a: &Agent) -> AgentStatus {
         refused: a.refused.clone(),
         paused: a.paused,
         alive: true,
+        load: a.load.clone(),
     }
 }
 
@@ -448,6 +452,7 @@ impl Scheduler {
             name.clone(),
             Agent {
                 free_memory: info.memory_bytes,
+                load: MachineLoad::default(),
                 paused: false,
                 ready_set: info.ready_set,
                 held_sets: Vec::new(),
@@ -477,6 +482,7 @@ impl Scheduler {
         };
         agent.seen = now;
         agent.free_memory = beat.free_memory_bytes;
+        agent.load.clone_from(&beat.load);
         agent.paused = beat.paused;
         agent.ready_set = beat.ready_set;
         agent.held_sets.clone_from(&beat.held_sets);
@@ -876,7 +882,8 @@ impl Scheduler {
                     && !lent.contains(&key)
                 {
                     // The cell's own builds go before what it runs for others.
-                    let order = (build.lent, Reverse(chain[i]), build.order, i);
+                    let priority = Reverse(work.policy.priority);
+                    let order = (build.lent, priority, Reverse(chain[i]), build.order, i);
                     jobs.push((order, key, build));
                 }
             }
@@ -956,7 +963,7 @@ impl Scheduler {
             let Some(needed) = build.needed(job) else {
                 continue;
             };
-            if self.looked.insert(key) {
+            if !work.policy.fresh && self.looked.insert(key) {
                 let cached = state
                     .results
                     .get(&result_key(&builder, input, &needed))
@@ -1005,6 +1012,8 @@ impl Scheduler {
                 memory: needs.memory_bytes,
                 video: needs.video_memory_bytes,
                 gpu: needs.gpu.clone(),
+                only: work.policy.only.clone(),
+                never: work.policy.never.clone(),
             };
             if any_refused {
                 let why = refusals
@@ -1027,7 +1036,8 @@ impl Scheduler {
                 (0..slots.len())
                     .filter(|&i| {
                         agents.get(&slots[i].name).is_some_and(|a| {
-                            meets(&a.info, class.lane, needs)
+                            work.policy.allows(&slots[i].name)
+                                && meets(&a.info, class.lane, needs)
                                 && ready(a, state, class.set, &class.builder)
                         })
                     })
@@ -1063,6 +1073,7 @@ impl Scheduler {
                 .iter()
                 .filter(|&(&i, _)| {
                     fits(i, &slots).is_some()
+                        && work.policy.allows(&slots[i].name)
                         && agents.get(&slots[i].name).is_some_and(|a| {
                             meets(&a.info, spec.lane, needs)
                                 && ready(a, state, build.set, &work.builder(job))

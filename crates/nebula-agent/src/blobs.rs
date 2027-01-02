@@ -1,10 +1,10 @@
 //! Serving the store to others, and fetching from theirs.
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 use nebula_net::{Cluster, Conn, Handler, Key, Peers};
 use nebula_proto::wire::{Request, Response, Role};
@@ -49,6 +49,8 @@ pub(crate) struct Unfetched {
     /// The machines that have it could not give it: nothing is wrong with the
     /// blob or with this machine, and it may work later or elsewhere.
     pub away: bool,
+    /// No machine is known to have it at all.
+    pub nowhere: bool,
 }
 
 impl std::fmt::Display for Unfetched {
@@ -61,6 +63,7 @@ fn away(message: impl ToString) -> Unfetched {
     Unfetched {
         message: message.to_string(),
         away: true,
+        nowhere: false,
     }
 }
 
@@ -68,6 +71,7 @@ fn here(message: impl ToString) -> Unfetched {
     Unfetched {
         message: message.to_string(),
         away: false,
+        nowhere: false,
     }
 }
 
@@ -119,7 +123,10 @@ impl Fetcher {
         blob: BlobId,
         sources: &[String],
     ) -> Result<PathBuf, Unfetched> {
-        let mut last = away("nobody holds it");
+        let mut last = Unfetched {
+            nowhere: true,
+            ..away("nobody holds it")
+        };
         let mut addresses = sources.to_vec();
         for attempt in 0..3 {
             if let Some(path) = self.stored(blob).await {
@@ -136,7 +143,9 @@ impl Fetcher {
                     addresses = locations
                         .into_iter()
                         .filter(|location| location.blob == blob)
-                        .flat_map(|location| location.holders)
+                        // One just uploaded is where it belongs before the
+                        // leader has heard of it.
+                        .flat_map(|location| location.holders.into_iter().chain(location.belongs))
                         .collect();
                 }
             }
@@ -149,6 +158,7 @@ impl Fetcher {
                     Err(error) => {
                         last = Unfetched {
                             message: format!("{address}: {error}"),
+                            nowhere: last.nowhere && error.message.contains("no blob"),
                             ..error
                         }
                     }
@@ -186,7 +196,7 @@ impl Fetcher {
         blob: BlobId,
         temp: &std::path::Path,
     ) -> Result<PathBuf, Unfetched> {
-        let mut file = std::fs::File::create(temp).map_err(here)?;
+        let mut file = tokio::fs::File::create(temp).await.map_err(here)?;
         let mut offset = 0;
         loop {
             let request = Request::GetBlob { blob, offset };
@@ -200,11 +210,12 @@ impl Fetcher {
             if total > self.store.limit() || offset > total || (data.is_empty() && offset < total) {
                 return Err(here("the blob does not fit"));
             }
-            file.write_all(&data).map_err(here)?;
+            file.write_all(&data).await.map_err(here)?;
             if offset == total {
                 break;
             }
         }
+        file.flush().await.map_err(here)?;
         drop(file);
         self.peers.give(address, conn);
         let store = self.store.clone();

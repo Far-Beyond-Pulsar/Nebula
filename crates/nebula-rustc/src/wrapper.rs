@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use crate::args::Invocation;
 use crate::config::Config;
-use crate::decide::{big_enough, decide};
+use crate::decide::{big_enough, decide, Local};
 use crate::gather::{absolute, gather};
 use crate::manifest::{Answer, Manifest};
-use crate::{log, remote};
+use crate::{log, remote, report};
 
 /// Which compiler to run, and with what, as cargo tells a wrapper.
 #[derive(Debug, PartialEq, Eq)]
@@ -164,6 +164,24 @@ fn run_cached(config: &Config, call: &Call, cache: &Path, addr: &str) -> i32 {
     }
 }
 
+/// A program compiled elsewhere must still be runnable: a build script is.
+#[cfg(unix)]
+fn runnable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let program = [&b"\x7fELF"[..], &[0xcf, 0xfa, 0xed, 0xfe]]
+        .iter()
+        .any(|magic| bytes.starts_with(magic));
+    if program {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn runnable(_: &Path, _: &[u8]) -> io::Result<()> {
+    Ok(())
+}
+
 /// Write the outputs where the compiler would have, and nowhere else.
 fn write_outputs(manifest: &Manifest, answer: &Answer) -> io::Result<()> {
     for file in &answer.files {
@@ -179,31 +197,73 @@ fn write_outputs(manifest: &Manifest, answer: &Answer) -> io::Result<()> {
         let partial = parent.join(partial);
         std::fs::create_dir_all(parent)?;
         std::fs::write(&partial, &file.bytes)?;
+        runnable(&partial, &file.bytes)?;
         std::fs::rename(&partial, path)?;
     }
     Ok(())
 }
 
-fn send(
-    config: &Config,
-    call: &Call,
-) -> Result<(Manifest, Answer), Box<dyn std::error::Error + Send + Sync>> {
-    if call.rustc.file_stem().is_some_and(|s| s != "rustc") {
-        return Err("only rustc is sent".into());
-    }
-    let args: Vec<String> = call
-        .args
-        .iter()
-        .map(|a| {
-            a.to_str()
-                .map(str::to_owned)
-                .ok_or("an argument is not UTF-8")
-        })
-        .collect::<Result<_, _>>()?;
-    let i = Invocation::parse(&args).map_err(|a| format!("unknown argument {a}"))?;
-    decide(&i).map_err(|why| why.to_string())?;
+/// Why a compile was not done by the cluster: a short word the editor can group
+/// by, and the whole reason.
+struct Here {
+    code: &'static str,
+    why: String,
+    /// What the compiler on an agent said, if one ran and failed.
+    said: Option<Box<Answer>>,
+}
 
-    let cwd = std::env::current_dir()?;
+fn here(code: &'static str) -> impl Fn(String) -> Here {
+    move |why| Here {
+        code,
+        why,
+        said: None,
+    }
+}
+
+/// The arguments, with those that a file holds (`@file`, which cargo uses when
+/// a command line is too long) in its place.
+fn arguments(call: &Call) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for arg in &call.args {
+        let arg = arg.to_str().ok_or("an argument is not UTF-8")?;
+        match arg.strip_prefix('@') {
+            Some(file) => {
+                let held = std::fs::read_to_string(file).map_err(|e| format!("{file}: {e}"))?;
+                out.extend(held.lines().map(str::to_owned));
+            }
+            None => out.push(arg.to_owned()),
+        }
+    }
+    Ok(out)
+}
+
+/// A compile the cluster did.
+struct Done {
+    manifest: Manifest,
+    answer: Answer,
+    machine: Option<String>,
+}
+
+fn send(config: &Config, call: &Call) -> Result<Done, Here> {
+    if call.rustc.file_stem().is_some_and(|s| s != "rustc") {
+        return Err(here("not-rustc")("only rustc is sent".into()));
+    }
+    let args = arguments(call).map_err(here("arguments"))?;
+    let mut i =
+        Invocation::parse(&args).map_err(|a| here("arguments")(format!("unknown argument {a}")))?;
+    decide(&i).map_err(|why| match why {
+        Local::Query | Local::NoSource => here("query")(why.to_string()),
+        _ => here("this-machine")(why.to_string()),
+    })?;
+    if i.links() && !config.link {
+        return Err(here("this-machine")(
+            "linking is kept here (NEBULA_RUSTC_LINK=0)".into(),
+        ));
+    }
+    i.without_incremental();
+
+    let failed = |code| move |e: io::Error| here(code)(e.to_string());
+    let cwd = std::env::current_dir().map_err(failed("io"))?;
     let env: BTreeMap<String, String> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect();
@@ -223,16 +283,196 @@ fn send(
         );
     }
     let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-    big_enough(&dirs, config.min_source_bytes).map_err(|why| why.to_string())?;
+    big_enough(&dirs, config.min_source_bytes).map_err(|why| here("small")(why.to_string()))?;
 
     if !remote::reachable(config) {
-        return Err("no coordinator takes a connection".into());
+        return Err(here("no-cluster")(
+            "no coordinator takes a connection".into(),
+        ));
     }
-    let gathered = gather(&call.rustc, &i, &cwd, &env, config.max_input_bytes)?;
-    let manifest = gathered.manifest.clone();
+    let gathered =
+        gather(&call.rustc, &i, &cwd, &env, config.max_input_bytes).map_err(failed("inputs"))?;
     let title = format!("rustc {}", i.crate_name.as_deref().unwrap_or("crate"));
-    let answer = remote::compile(config, &title, gathered)?;
-    Ok((manifest, answer))
+    // A failure may be one agent's, or a moment without a leader: try again
+    // before this machine does the work.
+    let mut last = here("cluster")("not tried".into());
+    for attempt in 1..=config.tries {
+        match remote::compile(config, &title, &gathered) {
+            Ok((answer, machine)) if answer.code == 0 => {
+                return Ok(Done {
+                    manifest: gathered.manifest.clone(),
+                    answer,
+                    machine,
+                });
+            }
+            Ok((answer, machine)) => {
+                let wrong = is_the_codes_error(&answer.stderr);
+                let code = if wrong {
+                    "compile-error"
+                } else {
+                    "failed-there"
+                };
+                last = here(code)(format!(
+                    "the remote compile exited with {} on {}: {}",
+                    answer.code,
+                    machine.as_deref().unwrap_or("an agent"),
+                    first_error(&answer.stderr)
+                ));
+                last.said = Some(Box::new(answer));
+                // Another machine would say the same.
+                if wrong {
+                    break;
+                }
+            }
+            Err(error) => last = here("cluster")(error.to_string()),
+        }
+        if attempt < config.tries {
+            log::line(
+                config.log.as_deref(),
+                &format!("trying again: {}", last.why),
+            );
+        }
+    }
+    Err(last)
+}
+
+/// Errors that a machine can cause by not having what the caller's has.
+const MAY_BE_THE_MACHINE: &[&str] = &[
+    "E0460", "E0461", "E0462", "E0463", "E0464", "E0465", "E0514", "E0519", "E0523", "E0554",
+    "E0583", "E0786",
+];
+
+/// Whether a failed compile is plainly a mistake in the code, which every
+/// machine would report: each error has a number of the compiler's and a place
+/// in a file. Anything else (a linker, a missing file, a macro that stopped) may
+/// be the agent's doing, and this machine's compiler has the last word on it.
+fn is_the_codes_error(stderr: &[u8]) -> bool {
+    let mut found = false;
+    for line in String::from_utf8_lossy(stderr).lines() {
+        let Ok(said) = serde_json::from_str::<serde_json::Value>(line) else {
+            // Cargo asks for messages as JSON: anything else is not rustc's
+            // account of the code.
+            return false;
+        };
+        if said["level"] != "error" {
+            continue;
+        }
+        let message = said["message"].as_str().unwrap_or_default();
+        if message.starts_with("aborting due to") {
+            continue;
+        }
+        let numbered = said["code"]["code"]
+            .as_str()
+            .is_some_and(|code| !MAY_BE_THE_MACHINE.contains(&code));
+        if !numbered || said["spans"].as_array().is_none_or(Vec::is_empty) {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
+/// Whether a compile that `NEBULA_RUSTC_REQUIRE` holds to the cluster failed
+/// to get it done there. What a setting keeps on this machine on purpose does
+/// not count.
+fn not_delivered(code: &str) -> bool {
+    matches!(code, "no-cluster" | "cluster" | "failed-there")
+}
+
+/// Give cargo all that a compiler elsewhere said, and its exit code.
+fn pass_on(answer: &Answer) -> i32 {
+    let _ = io::stdout().write_all(&answer.stdout);
+    let _ = io::stderr().write_all(&answer.stderr);
+    answer.code
+}
+
+/// Whether the call is a build script's own: it writes into the script's
+/// folder, where cargo never puts a crate.
+fn is_probe(call: &Call, out_dir: Option<std::ffi::OsString>) -> bool {
+    let Some(out_dir) = out_dir else {
+        return false;
+    };
+    let mut args = call.args.iter();
+    while let Some(arg) = args.next() {
+        let value = match arg.to_str() {
+            Some("--out-dir" | "-o") => args.next().map(PathBuf::from),
+            Some(a) => a.strip_prefix("--out-dir=").map(PathBuf::from),
+            None => None,
+        };
+        if value.is_some_and(|dir| dir.starts_with(&out_dir)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// What the compiler's messages in JSON say of its errors, as it would print
+/// them.
+fn rendered_errors(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        let Ok(said) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let message = said["message"].as_str().unwrap_or_default();
+        if said["level"] != "error" || message.starts_with("aborting due to") {
+            continue;
+        }
+        out.push_str(said["rendered"].as_str().unwrap_or(message));
+    }
+    // Without the colours cargo may have asked for.
+    let mut plain = String::new();
+    let mut chars = out.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            chars.find(char::is_ascii_alphabetic);
+        } else {
+            plain.push(c);
+        }
+    }
+    plain.trim().chars().take(1500).collect()
+}
+
+/// What of a failed compile's messages best says what failed.
+fn first_error(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    // A linker's own errors say what is wrong; rustc's line only that it ran.
+    // They are inside a message, where JSON has made each line end an escape.
+    let linker: Vec<&str> = text
+        .split('\n')
+        .flat_map(|line| line.split("\\n"))
+        .filter(|line| line.contains("error LNK") || line.contains("undefined reference"))
+        .take(5)
+        .collect();
+    if !linker.is_empty() {
+        return linker.join(" | ").chars().take(2000).collect();
+    }
+    let rendered = rendered_errors(&text);
+    if !rendered.is_empty() {
+        return rendered;
+    }
+    let line = text
+        .lines()
+        .find(|line| line.contains("error"))
+        .or_else(|| text.lines().next())
+        .unwrap_or("it said nothing");
+    line.chars().take(400).collect()
+}
+
+/// [`run_here`], coming back when the compiler ends.
+fn run_and_wait(config: &Config, call: &Call) -> i32 {
+    if config.cache.is_some() && config.proxy.is_some() {
+        return run_here(config, call);
+    }
+    let mut command = local_command(config.cache.as_deref(), call);
+    match command.status() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(error) => {
+            let program = command.get_program().to_string_lossy();
+            eprintln!("nebula-rustc: cannot run {program}: {error}");
+            1
+        }
+    }
 }
 
 /// Do what cargo asked and return the exit code.
@@ -247,31 +487,128 @@ pub fn run(config: &Config, call: &Call) -> i32 {
         .skip_while(|a| *a != "--crate-name")
         .nth(1)
         .map_or_else(|| "?".into(), |a| a.to_string_lossy().into_owned());
+    let started = report::now_ms();
+    // A build script trying what the compiler can do. It is meant to fail on
+    // some machines, and its answer is about this one: it runs here, once.
+    if is_probe(call, std::env::var_os("OUT_DIR")) {
+        log::line(log, &format!("{name}: a build script's probe, run here"));
+        let code = run_and_wait(config, call);
+        let why = "a build script's test of the compiler; failing is an answer";
+        report::local(config, &name, started, "probe", why, code);
+        return code;
+    }
     let why = match send(config, call) {
-        // A failure may be this cluster's and not the code's (a missing
-        // system library, say), and this machine's compiler has the last word.
-        Ok((_, answer)) if answer.code != 0 => {
-            format!("the remote compile exited with {}", answer.code)
-        }
-        Ok((manifest, answer)) => match write_outputs(&manifest, &answer) {
+        Ok(done) => match write_outputs(&done.manifest, &done.answer) {
             Ok(()) => {
                 log::line(log, &format!("{name}: compiled on the cluster"));
+                report::cluster(config, &name, started, done.machine.as_deref());
                 // The outputs are in place before cargo reads that they are.
-                let _ = io::stdout().write_all(&answer.stdout);
-                let _ = io::stderr().write_all(&answer.stderr);
+                let _ = io::stdout().write_all(&done.answer.stdout);
+                let _ = io::stderr().write_all(&done.answer.stderr);
                 return 0;
             }
-            Err(error) => error.to_string(),
+            Err(error) => here("io")(error.to_string()),
         },
-        Err(error) => error.to_string(),
+        Err(why) => why,
     };
-    log::line(log, &format!("{name}: compiling here: {why}"));
-    run_here(config, call)
+    if why.code == "compile-error" {
+        if let Some(said) = &why.said {
+            log::line(log, &format!("{name}: failed on the cluster: {}", why.why));
+            report::failed(config, &name, started, why.code, &why.why, said.code);
+            return pass_on(said);
+        }
+    }
+    if config.require && not_delivered(why.code) {
+        log::line(log, &format!("{name}: not compiled: {}", why.why));
+        let code = why.said.as_deref().map_or(1, |said| said.code);
+        report::failed(config, &name, started, why.code, &why.why, code);
+        if let Some(said) = &why.said {
+            pass_on(said);
+        }
+        eprintln!(
+            "error: nebula-rustc: the cluster did not compile {name}, and this build may not \
+             compile it here (NEBULA_RUSTC_REQUIRE=1): {}",
+            why.why
+        );
+        return code;
+    }
+    log::line(log, &format!("{name}: compiling here: {}", why.why));
+    // A question about the compiler is no compile of a crate.
+    if why.code == "query" || (config.report.is_none() && why.code == "no-cluster") {
+        return run_here(config, call);
+    }
+    // Stay beside the compile, to say how long it took.
+    let code = run_and_wait(config, call);
+    report::local(config, &name, started, why.code, &why.why, code);
+    code
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_scripts_probe_and_its_error_are_told() {
+        let call = |args: &[&str]| Call {
+            rustc: "rustc".into(),
+            args: args.iter().map(Into::into).collect(),
+        };
+        let out = || Some("/t/build/x-1/out".into());
+        for args in [
+            ["--out-dir", "/t/build/x-1/out"],
+            ["--out-dir", "/t/build/x-1/out/probe"],
+            ["-o", "/t/build/x-1/out/p"],
+        ] {
+            assert!(is_probe(&call(&args), out()), "{args:?}");
+            assert!(!is_probe(&call(&args), None));
+        }
+        assert!(!is_probe(&call(&["--out-dir", "/t/deps"]), out()));
+
+        let said = "{\"level\":\"error\",\"message\":\"bad\",\"rendered\":\"\\u001b[1merror\\u001b[0m: bad\\n --> a.rs\\n\"}\n";
+        assert_eq!(first_error(said.as_bytes()), "error: bad\n --> a.rs");
+    }
+
+    #[test]
+    fn a_mistake_in_the_code_is_told_from_a_machines() {
+        let error = |code: &str, spans: &str| {
+            format!(
+                "{{\"level\":\"error\",\"message\":\"m\",\"code\":{code},\"spans\":{spans}}}\n\
+                 {{\"level\":\"error\",\"message\":\"aborting due to 1 previous error\",\
+                 \"code\":null,\"spans\":[]}}\n"
+            )
+        };
+        let typed = error(r#"{"code":"E0308"}"#, "[{}]");
+        assert!(is_the_codes_error(typed.as_bytes()));
+        for other in [
+            error(r#"{"code":"E0463"}"#, "[{}]"),
+            error("null", "[{}]"),
+            error(r#"{"code":"E0308"}"#, "[]"),
+            "error: linking with `link.exe` failed\n".into(),
+            String::new(),
+        ] {
+            assert!(!is_the_codes_error(other.as_bytes()), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_linkers_own_lines_are_kept() {
+        let said = br#"{"level":"error","message":"linking failed","rendered":"error: linking failed\n  = note: a.obj : error LNK2019: unresolved external symbol x\r\n b.dll : fatal error LNK1120: 1 unresolved externals\n"}"#;
+        let kept = first_error(said);
+        assert!(
+            kept.contains("LNK2019") && kept.contains("LNK1120"),
+            "{kept}"
+        );
+    }
+
+    #[test]
+    fn only_the_cluster_failing_counts_against_requiring_it() {
+        for code in ["no-cluster", "cluster", "failed-there"] {
+            assert!(not_delivered(code), "{code}");
+        }
+        for code in ["this-machine", "small", "query", "compile-error", "inputs"] {
+            assert!(!not_delivered(code), "{code}");
+        }
+    }
 
     fn words(line: &str) -> Vec<OsString> {
         line.split_whitespace().map(OsString::from).collect()
@@ -310,6 +647,7 @@ mod tests {
             dirs: Vec::new(),
             out_dir: out.to_str().unwrap().into(),
             emit_paths: Vec::new(),
+            linker: None,
         };
         let mut answer = Answer {
             code: 0,

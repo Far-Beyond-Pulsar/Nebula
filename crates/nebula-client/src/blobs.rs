@@ -1,5 +1,6 @@
 //! Moving blobs to and from the agents that keep them.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -78,6 +79,35 @@ async fn get(conn: &mut Conn, blob: BlobId) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+async fn read(path: &Path) -> Result<Vec<u8>, Error> {
+    tokio::fs::read(path).await.map_err(|source| Error::File {
+        path: path.into(),
+        source,
+    })
+}
+
+/// Which of `blobs` the agent at `addr` says it has.
+async fn has(peers: &Peers, addr: &str, blobs: Vec<BlobId>) -> Result<Vec<BlobId>, Error> {
+    let mut there = Vec::new();
+    for part in blobs.chunks(4_000) {
+        loop {
+            let (mut conn, reused) = peers.take(addr).await?;
+            let request = Request::HasBlobs(part.to_vec());
+            match Cluster::exchange(&mut conn, &request).await {
+                Ok(Response::Has(has)) => {
+                    peers.give(addr, conn);
+                    there.extend(part.iter().zip(has).filter(|(_, h)| *h).map(|(b, _)| *b));
+                    break;
+                }
+                Ok(_) => return Err(Error::Unexpected("HasBlobs")),
+                Err(_) if reused => peers.forget(addr),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(there)
+}
+
 /// [`put`] over a kept connection, on a new one if the kept one had died.
 async fn put_to(peers: &Peers, addr: &str, blob: BlobId, bytes: &[u8]) -> Result<(), Error> {
     loop {
@@ -124,15 +154,54 @@ impl Client {
             .ok_or(Error::Unexpected("Locate"))
     }
 
+    /// Which of `blobs` no agent has: each holder the leader names is asked,
+    /// since its word is some seconds old. Asking also tells a holder that the
+    /// file is wanted, so that it keeps it.
+    pub async fn missing(&self, blobs: Vec<BlobId>) -> Result<Vec<BlobId>, Error> {
+        let mut at: HashMap<String, Vec<BlobId>> = HashMap::new();
+        for location in self.locate(blobs.clone()).await? {
+            for addr in location.holders {
+                at.entry(addr).or_default().push(location.blob);
+            }
+        }
+        let mut asks = JoinSet::new();
+        for (addr, held) in at {
+            let peers = self.peers.clone();
+            asks.spawn(async move { has(&peers, &addr, held).await });
+        }
+        let mut there = HashSet::new();
+        while let Some(answer) = asks.join_next().await {
+            // One that does not answer confirms nothing.
+            if let Ok(Ok(confirmed)) = answer {
+                there.extend(confirmed);
+            }
+        }
+        Ok(blobs
+            .into_iter()
+            .filter(|blob| !there.contains(blob))
+            .collect())
+    }
+
     /// Give `bytes` to the cluster, unless an agent already holds them. Fails
     /// with [`Error::NoAgents`] while there is no agent to keep them.
     pub async fn upload(&self, bytes: impl Into<Vec<u8>>) -> Result<BlobId, Error> {
         let bytes = Arc::new(bytes.into());
         let blob = BlobId::of(&bytes);
-        let location = self.location(blob).await?;
-        if !location.holders.is_empty() {
+        if !self.location(blob).await?.holders.is_empty() {
             return Ok(blob);
         }
+        self.send(blob, bytes).await
+    }
+
+    /// [`Client::upload`] without asking whether it is held, for a blob that
+    /// [`Client::missing`] named.
+    pub async fn upload_missing_file(&self, path: impl AsRef<Path>) -> Result<BlobId, Error> {
+        let bytes = Arc::new(read(path.as_ref()).await?);
+        self.send(BlobId::of(&bytes), bytes).await
+    }
+
+    async fn send(&self, blob: BlobId, bytes: Arc<Vec<u8>>) -> Result<BlobId, Error> {
+        let location = self.location(blob).await?;
         if location.belongs.is_empty() {
             return Err(Error::NoAgents);
         }
@@ -163,12 +232,7 @@ impl Client {
 
     /// [`Client::upload`] the contents of a file.
     pub async fn upload_file(&self, path: impl AsRef<Path>) -> Result<BlobId, Error> {
-        let path = path.as_ref();
-        let bytes = tokio::fs::read(path).await.map_err(|source| Error::File {
-            path: path.into(),
-            source,
-        })?;
-        self.upload(bytes).await
+        self.upload(read(path.as_ref()).await?).await
     }
 
     /// The bytes of a blob, from whichever holder gives the right ones.

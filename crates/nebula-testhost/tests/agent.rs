@@ -726,6 +726,7 @@ async fn blobs_are_kept_up_to_the_limit() {
     let mut config = test.config();
     config.host = None;
     config.blob_limit = 5 << 20;
+    config.blob_keep = Duration::ZERO;
     test.start(config).await;
     let store = test.store(Role::Client);
 

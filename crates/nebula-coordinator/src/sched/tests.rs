@@ -57,6 +57,7 @@ fn beat(name: &str, running: Vec<Running>) -> Heartbeat {
         events: Vec::new(),
         held_sets: Vec::new(),
         refused: Vec::new(),
+        load: Default::default(),
     }
 }
 
@@ -80,6 +81,7 @@ fn submit(state: &mut State, term: u64, jobs: &[(&[u32], u64)]) -> BuildId {
         inputs: (0..jobs.len()).map(input).collect(),
         graph,
         requirements: Vec::new(),
+        policy: Default::default(),
     };
     let set = state.current;
     state.apply(

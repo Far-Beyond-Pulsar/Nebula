@@ -233,6 +233,7 @@ async fn run_agent(
                     events: std::mem::take(&mut seen.said),
                     held_sets: seen.held_sets.clone(),
                     refused: Vec::new(),
+                    load: Default::default(),
                 }))
             } else {
                 Request::Register(Box::new(info(&seen)))
@@ -348,6 +349,7 @@ pub fn submission(label: &str, builder: &str, jobs: usize) -> Submission {
         graph,
         inputs: inputs(label, jobs),
         requirements: Vec::new(),
+        policy: Default::default(),
     }
 }
 

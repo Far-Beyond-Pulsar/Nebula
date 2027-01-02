@@ -11,6 +11,7 @@ mod builtin;
 mod host;
 mod jobs;
 mod link;
+mod load;
 mod machine;
 mod sets;
 mod store;
@@ -24,6 +25,7 @@ use std::time::Duration;
 
 use nebula_net::sign::Public;
 use nebula_net::{Cluster, Keys};
+use nebula_proto::wire::MachineLoad;
 use nebula_proto::wire::{Gpu, Role};
 use tokio::net::TcpListener;
 
@@ -42,6 +44,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// The most bytes of blobs kept, apart from those of running jobs.
     pub blob_limit: u64,
+    /// A blob asked for this recently is not removed until the store is at
+    /// twice its limit.
+    pub blob_keep: Duration,
     /// The most bytes of synced plugin sets kept.
     pub set_limit: u64,
     pub blob_listen: String,
@@ -74,6 +79,7 @@ impl Config {
             keys,
             data_dir,
             blob_limit: 10 << 30,
+            blob_keep: store::KEEP,
             set_limit: 4 << 30,
             blob_listen: "0.0.0.0:7450".into(),
             advertise: None,
@@ -119,6 +125,8 @@ struct Shared {
     /// Names job folders.
     next_job: AtomicU64,
     toolchains: Vec<String>,
+    /// The machine's load as last measured.
+    load: Arc<Mutex<MachineLoad>>,
 }
 
 /// A lock that a panic elsewhere does not break.
@@ -150,7 +158,11 @@ pub async fn run(mut config: Config, stop: impl Future<Output = ()>) -> Result<(
     std::fs::create_dir_all(&config.data_dir)?;
     config.data_dir = std::path::absolute(&config.data_dir)?;
 
-    let store = Arc::new(store::Store::open(&config.data_dir, config.blob_limit)?);
+    let store = Arc::new(store::Store::open_keeping(
+        &config.data_dir,
+        config.blob_limit,
+        config.blob_keep,
+    )?);
     // Job folders and synced sets do not outlive the agent.
     let jobs_dir = config.data_dir.join("jobs");
     remove_dir(&jobs_dir)?;
@@ -164,7 +176,9 @@ pub async fn run(mut config: Config, stop: impl Future<Output = ()>) -> Result<(
         Some(_) => Some(hosts.probe(sets.empty_dir()).await.map_err(Error::Host)?),
         None => None,
     };
+    let load = load::watch(&config.data_dir);
     let shared = Arc::new(Shared {
+        load,
         cluster: Cluster::new(
             config.coordinators.clone(),
             Role::Agent,

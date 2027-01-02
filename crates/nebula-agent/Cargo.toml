@@ -18,7 +18,7 @@ tracing = { workspace = true }
 clap = { workspace = true }
 tracing-subscriber = { workspace = true }
 bincode = { workspace = true, features = ["std", "serde"] }
-sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+sysinfo = { version = "0.37", default-features = false, features = ["system", "disk", "network"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

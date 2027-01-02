@@ -20,6 +20,7 @@ mod log;
 pub mod manifest;
 pub mod proxy;
 mod remote;
+mod report;
 mod run;
 mod temp;
 mod toolchain;
