@@ -69,6 +69,10 @@ The `nebula-coordinator`, `nebula-agent` and `nebula` programs make a cluster
 that runs build jobs: three or five coordinators that agree through Raft, and an
 agent on every machine that does work. `deploy/cluster/` holds its test.
 
+A coordinator started with `--web 127.0.0.1:7480` also serves the cluster as a
+page in a browser, with its builds, lanes and log. See
+[`crates/nebula-web`](crates/nebula-web/README.md).
+
 A small cluster is one such group. A very large one is divided into cells, each
 a group with its own agents, plus a root group that records the cells and which
 cell has each build:

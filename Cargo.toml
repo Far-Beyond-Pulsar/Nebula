@@ -8,6 +8,7 @@ members = [
     "crates/nebula-agent",
     "crates/nebula-client",
     "crates/nebula-cli",
+    "crates/nebula-web",
     "crates/nebula-rustc",
     "crates/nebula-testhost",
     "crates/nebula-cluster-test",
@@ -45,6 +46,7 @@ nebula-net        = { path = "crates/nebula-net" }
 nebula-coordinator = { path = "crates/nebula-coordinator" }
 nebula-agent      = { path = "crates/nebula-agent" }
 nebula-client     = { path = "crates/nebula-client" }
+nebula-web        = { path = "crates/nebula-web" }
 nebula-core       = { path = "crates/nebula-core" }
 nebula-gpu        = { path = "crates/nebula-gpu" }
 nebula-serialize  = { path = "crates/nebula-serialize" }
