@@ -10,6 +10,7 @@ repository  = "https://github.com/Far-Beyond-Pulsar/Nebula"
 [dependencies]
 nebula-proto = { workspace = true }
 nebula-net = { workspace = true }
+nebula-web = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

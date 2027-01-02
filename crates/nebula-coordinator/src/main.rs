@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::builder::BoolishValueParser;
+use clap::{ArgAction, Parser};
 use nebula_coordinator::sched::SchedConfig;
 use nebula_coordinator::{Config, Coordinator, Place};
-use nebula_net::Keys;
+use nebula_net::{Key, Keys};
+use nebula_web::{Access, Dashboard};
 use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 
 /// Holds a Nebula cluster's builds and schedules them. Keys are read from
 /// NEBULA_CLUSTER_KEY (required), NEBULA_SUBMIT_KEY and NEBULA_ADMIN_KEY.
@@ -67,6 +70,56 @@ struct Args {
     /// A job whose plugin every capable agent refuses fails after this long.
     #[arg(long, env = "NEBULA_REFUSED_WAIT_MS", default_value_t = 30_000)]
     refused_wait_ms: u64,
+    /// Serve the cluster's web page on this address, such as 127.0.0.1:7480. It
+    /// reads with NEBULA_SUBMIT_KEY, which no browser is sent. A browser on
+    /// another machine needs NEBULA_VIEW_KEY.
+    #[arg(long, env = "NEBULA_WEB")]
+    web: Option<String>,
+    /// The --web port is reached only through one published on the host's
+    /// 127.0.0.1, as into a container, so a browser that names this machine
+    /// needs no view key.
+    #[arg(
+        long,
+        env = "NEBULA_WEB_PUBLISHED_LOCALLY",
+        requires = "web",
+        action = ArgAction::SetTrue,
+        value_parser = BoolishValueParser::new()
+    )]
+    web_published_locally: bool,
+}
+
+/// Serve the cluster's web page beside the coordinator. Not being able to is no
+/// reason to stop coordinating.
+async fn web_page(
+    address: &str,
+    coordinators: Vec<String>,
+    submit: Option<Key>,
+    published_locally: bool,
+) -> Option<JoinHandle<()>> {
+    let Some(submit) = submit else {
+        tracing::warn!("no web page: it needs NEBULA_SUBMIT_KEY");
+        return None;
+    };
+    let listener = match TcpListener::bind(address).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::warn!("no web page: cannot listen on {address}: {error}");
+            return None;
+        }
+    };
+    let view_key = std::env::var("NEBULA_VIEW_KEY").ok();
+    let access = Access {
+        view_key: view_key.filter(|key| !key.is_empty()),
+        published_locally,
+    };
+    let page = Dashboard {
+        coordinators,
+        submit,
+        report: None,
+        access,
+    };
+    tracing::info!("the cluster's web page is on {address}");
+    Some(tokio::spawn(page.serve(listener)))
 }
 
 fn peer(text: &str) -> Result<(u64, String), String> {
@@ -86,6 +139,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         peers.insert(args.id, advertise);
     }
     let keys = Keys::from_env()?;
+    let coordinators: Vec<String> = peers.values().cloned().collect();
+    let submit = keys.submit.clone();
     let mut config = Config::new(args.id, peers, args.data_dir, keys);
     config.cell = args.cell;
     config.place = match args.root {
@@ -108,6 +163,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = TcpListener::bind(&args.listen).await?;
     let coordinator = Coordinator::start(config, listener).await?;
+    let page = match &args.web {
+        Some(address) => web_page(address, coordinators, submit, args.web_published_locally).await,
+        None => None,
+    };
     let failed = tokio::select! {
         signal = tokio::signal::ctrl_c() => {
             signal?;
@@ -115,6 +174,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         () = coordinator.failed() => true,
     };
+    if let Some(page) = page {
+        page.abort();
+    }
     coordinator.shutdown().await;
     if failed {
         return Err("raft stopped; see the log".into());
