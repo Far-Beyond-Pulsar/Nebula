@@ -329,9 +329,13 @@ fn compile(
     let mut command = Command::new(&rustc);
     // Ours is given first: where two apply, rustc takes the last, so the
     // caller's own remappings win.
-    command
-        .arg(format!("--remap-path-prefix={root_text}=/"))
-        .args(args);
+    let mut all = vec![format!("--remap-path-prefix={root_text}=/")];
+    all.extend(args);
+    at(
+        "writing the arguments in",
+        temp.path(),
+        crate::args::give(&mut command, all, temp.path()),
+    )?;
     // A program names its debug file by its whole path otherwise.
     if cfg!(target_env = "msvc") && manifest.linker.is_some() {
         command.arg("-Clink-arg=/PDBALTPATH:%_PDB%");

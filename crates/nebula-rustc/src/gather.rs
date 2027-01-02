@@ -173,8 +173,9 @@ fn dep_info(
             arg => args.push(arg.clone()),
         }
     }
-    let out = Command::new(rustc)
-        .args(render(&args, str::to_owned))
+    let mut command = Command::new(rustc);
+    crate::args::give(&mut command, render(&args, str::to_owned), temp.path())?;
+    let out = command
         .arg(format!("--emit=dep-info={}", file.display()))
         .arg("-Zbinary-dep-depinfo")
         .envs(env)
@@ -212,7 +213,7 @@ fn walk(dir: &Path, skip: &Path, into: &mut BTreeSet<PathBuf>, limit: usize) -> 
 }
 
 /// The most files one compile sends.
-const MAX_FILES: usize = 20_000;
+const MAX_FILES: usize = 100_000;
 
 /// Whether a variable that the crate did not read is sent anyway.
 fn usually_sent(name: &str) -> bool {

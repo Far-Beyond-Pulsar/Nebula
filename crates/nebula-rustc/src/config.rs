@@ -80,7 +80,7 @@ impl Config {
                 .collect(),
             submit_key: var("NEBULA_SUBMIT_KEY").and_then(|k| k.parse().ok()),
             min_source_bytes: number("NEBULA_RUSTC_MIN_SOURCE_KB", 0) * 1024,
-            max_input_bytes: number("NEBULA_RUSTC_MAX_INPUT_MB", 4096) << 20,
+            max_input_bytes: number("NEBULA_RUSTC_MAX_INPUT_MB", 16_384) << 20,
             queue: Duration::from_millis(number("NEBULA_RUSTC_QUEUE_MS", 600_000)),
             run: Duration::from_millis(number("NEBULA_RUSTC_TIMEOUT_MS", 3_600_000)),
             cache: var("NEBULA_RUSTC_CACHE")
