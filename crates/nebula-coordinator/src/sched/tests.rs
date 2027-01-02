@@ -550,6 +550,7 @@ fn a_refused_plugin_stops_only_its_own_builders() {
     let bare = |name: &str| {
         let mut info = agent(name, 1);
         info.builtin.clear();
+        info.host_version = Some("h".into());
         info.ready_set = 2;
         info.refused = vec![RefusedPlugin {
             set: 2,
@@ -627,6 +628,7 @@ fn a_job_waits_for_a_plugin_that_is_still_being_fetched() {
     let build = submit(&mut state, TERM, &[(&[], 1)]);
     let mut info = agent("a", 1);
     info.builtin.clear();
+    info.host_version = Some("h".into());
     let mut sched = scheduler(&state, vec![info]);
     for now in (0..10_000).step_by(500) {
         sched.heartbeat(now, &beat, &state);

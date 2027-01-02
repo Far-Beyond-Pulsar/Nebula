@@ -203,15 +203,14 @@ fn has(info: &AgentInfo, needs: &Requirements) -> bool {
 
 /// Whether this machine's builder host can load `plugin`.
 fn can_load(info: &AgentInfo, plugin: &PluginEntry) -> bool {
-    if plugin.files.is_empty() {
-        return true;
-    }
+    // A plugin with no files is part of the host itself, so it needs one too.
     info.host_version.as_ref() == Some(&plugin.host_version)
-        && plugin.files.iter().any(|file| {
-            file.platform
-                .split_once('-')
-                .is_some_and(|(os, arch)| os == info.os && arch == info.arch)
-        })
+        && (plugin.files.is_empty()
+            || plugin.files.iter().any(|file| {
+                file.platform
+                    .split_once('-')
+                    .is_some_and(|(os, arch)| os == info.os && arch == info.arch)
+            }))
 }
 
 fn offering<'a>(
