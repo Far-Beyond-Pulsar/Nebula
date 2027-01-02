@@ -150,7 +150,8 @@ function stats() {
   const s = D.status, t = now(), last = sessions().at(-1), live = agents().filter(a => a.alive), slots = sum(live, lanesOf);
   if (!last) return empty('Nothing to count yet', 'The figures of a build appear here while it runs.');
   const end = last.running.length ? t : last.end, took = Math.max(1, end - last.start);
-  const there = last.jobs.filter(j => !j.here);
+  // A compile from the cache took no lane.
+  const there = last.jobs.filter(j => !j.here && !j.cached);
   const building = sum(there, j => (j.end ?? t) - (j.run ?? j.start)), fetching = sum(there, j => (j.run ?? j.start) - j.start);
   const capacity = Math.max(slots * took, building + fetching, 1), used = (building + fetching) / capacity;
   const tiles = [
@@ -170,7 +171,7 @@ function stats() {
     const part = sum(mine, j => (j.end ?? t) - j.start) / Math.max(1, sum(g.agents, lanesOf) * took);
     return `<div class="hbar"><span>${esc(g.short)}</span><div class="track"><u style="width:${Math.min(100, part * 100)}%"></u></div><span>${Math.round(part * 100)}%</span></div>`;
   }).join('');
-  const slowest = [...last.jobs].sort((a, b) => ((b.end ?? t) - b.start) - ((a.end ?? t) - a.start)).slice(0, 12);
+  const slowest = last.jobs.filter(j => !j.cached).sort((a, b) => ((b.end ?? t) - b.start) - ((a.end ?? t) - a.start)).slice(0, 12);
   const most = Math.max(1, ...slowest.map(j => (j.end ?? t) - j.start));
   const table = `<div class="scrollx"><table><thead><tr><th>Crate</th><th>Machine</th><th>Fetching</th><th>Time</th><th class="wide"></th></tr></thead><tbody>${slowest.map(j => `<tr><td class="mono">${esc(unitOf(j.title))}${j.end == null ? ' <span class="inf xs">running</span>' : ''}</td><td>${esc(j.here ? 'This machine' : j.machine)}</td><td class="mono mut">${j.run != null ? dur(j.run - j.start) : '–'}</td><td class="mono">${dur((j.end ?? t) - j.start)}</td><td class="wide"><div class="track bare"><u style="width:${((j.end ?? t) - j.start) / most * 100}%;background:${j.fate === 'failed' ? '#ef4444' : j.fate ? '#eab308' : j.here ? '#c98500' : '#3987e5'}"></u></div></td></tr>`).join('')}</tbody></table></div>`;
   const kept = last.jobs.filter(j => j.here), why = new Map();
