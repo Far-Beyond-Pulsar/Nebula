@@ -212,10 +212,14 @@ pub fn note(config: &Config, note: CompileNote) {
     else {
         return;
     };
-    let _ = runtime.block_on(timeout(soon, async {
-        let client = Client::connect_with(config.coordinators.clone(), &keys, soon).await?;
-        client.note(note).await
-    }));
+    // The timer is made inside the runtime, which it needs to exist.
+    let _ = runtime.block_on(async {
+        timeout(soon, async {
+            let client = Client::connect_with(config.coordinators.clone(), &keys, soon).await?;
+            client.note(note).await
+        })
+        .await
+    });
 }
 
 /// Run `gathered` on the cluster.
@@ -229,6 +233,16 @@ pub fn compile(config: &Config, title: &str, gathered: &Gathered) -> Result<Comp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A note about a compile kept here must never stop the compile.
+    #[test]
+    fn a_note_to_a_cluster_that_is_not_there_is_given_up_quietly() {
+        let mut config = Config::from_env();
+        // A port nothing listens on.
+        config.coordinators = vec!["127.0.0.1:1".into()];
+        config.submit_key = Some("ab".repeat(32).parse().expect("a key"));
+        note(&config, CompileNote::default());
+    }
 
     #[test]
     fn only_a_cluster_seen_a_moment_ago_is_waited_for() {
