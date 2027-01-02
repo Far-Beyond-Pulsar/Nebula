@@ -28,6 +28,9 @@ Open <http://127.0.0.1:7480/>.
 | `--bind` | The address to listen on, by default 127.0.0.1 |
 | `--port` | The port, by default 7480 |
 
+[UI-SPEC.md](UI-SPEC.md) says how the page looks, for the editor's Nebula window to match. A change to the look is
+written there in the same commit.
+
 ## Who may see it
 
 A browser on the same machine that asks for `127.0.0.1` or `localhost` is let in. Any other needs the view key,
