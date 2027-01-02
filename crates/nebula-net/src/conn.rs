@@ -37,6 +37,23 @@ impl From<snow::Error> for Error {
     }
 }
 
+/// A TCP connection to `addr`. Windows refuses one for a moment when very many
+/// were opened and closed ("only one usage of each socket address"), so that is
+/// waited out, within the caller's patience.
+async fn open(addr: &str) -> std::io::Result<TcpStream> {
+    use std::io::ErrorKind::{AddrInUse, AddrNotAvailable};
+    let mut wait = std::time::Duration::from_millis(50);
+    loop {
+        match TcpStream::connect(addr).await {
+            Err(error) if matches!(error.kind(), AddrInUse | AddrNotAvailable) => {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// One encrypted connection.
 pub struct Conn {
     stream: TcpStream,
@@ -84,7 +101,7 @@ impl Conn {
     /// Connect to `addr` as `role`.
     pub async fn connect(addr: &str, role: Role, key: &Key) -> Result<Self, Error> {
         tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            let mut stream = TcpStream::connect(addr).await?;
+            let mut stream = open(addr).await?;
             stream.set_nodelay(true)?;
             let prologue = prologue(role_byte(role));
             let mut noise = builder(key, &prologue)?.build_initiator()?;

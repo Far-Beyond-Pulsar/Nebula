@@ -274,6 +274,29 @@ pub fn render(args: &[Arg], mut path: impl FnMut(&str) -> String) -> Vec<String>
         .collect()
 }
 
+/// Windows takes no command line of more than 32,767 characters.
+const LONGEST_COMMAND_LINE: usize = 30_000;
+
+/// Give `command`, which runs rustc, the arguments `args`: through a file in
+/// `scratch` (`@file`, a line for each) when the line would be too long.
+pub fn give(
+    command: &mut std::process::Command,
+    args: Vec<String>,
+    scratch: &std::path::Path,
+) -> std::io::Result<()> {
+    let length: usize = args.iter().map(|a| a.len() + 3).sum();
+    if length < LONGEST_COMMAND_LINE || args.iter().any(|a| a.contains(['\n', '\r'])) {
+        command.args(args);
+        return Ok(());
+    }
+    let file = scratch.join("arguments");
+    std::fs::write(&file, args.join("\n"))?;
+    let mut arg = std::ffi::OsString::from("@");
+    arg.push(file);
+    command.arg(arg);
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn words(line: &str) -> Vec<String> {
     line.split_whitespace().map(str::to_owned).collect()
@@ -343,5 +366,27 @@ mod tests {
         assert!(Invocation::parse(&words("a.rs b.rs")).is_err());
         assert!(Invocation::parse(&words("--crate-name")).is_err());
         assert!(Invocation::parse(&words("@args")).unwrap().unusual);
+    }
+}
+
+#[cfg(test)]
+mod give_tests {
+    #[test]
+    fn a_long_command_line_goes_through_a_file() {
+        let dir = std::env::temp_dir().join(format!("nebula-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let given = |args: Vec<String>| {
+            let mut command = std::process::Command::new("rustc");
+            super::give(&mut command, args, &dir).unwrap();
+            command.get_args().map(|a| a.to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(given(vec!["a".into(), "b".into()]).len(), 2);
+        let long: Vec<String> = (0..2_000).map(|n| format!("--cfg=feature_{n}")).collect();
+        let passed = given(long.clone());
+        assert_eq!(passed.len(), 1);
+        assert!(passed[0].to_str().unwrap().starts_with('@'));
+        let written = std::fs::read_to_string(dir.join("arguments")).unwrap();
+        assert_eq!(written.lines().collect::<Vec<_>>(), long);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
