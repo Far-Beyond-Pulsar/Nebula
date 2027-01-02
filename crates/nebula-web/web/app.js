@@ -31,7 +31,7 @@ const meter = (label, part, text, cls = '') => `<div class="meter"><span class="
 
 /** A small line of how many lanes a build kept busy. */
 function spark(s, t) {
-  const n = 120, end = s.running.length ? t : s.end, values = busy(s.jobs, s.start, Math.max(end, s.start + 1), n);
+  const n = 120, end = s.running.length ? t : s.end, values = busy(s.jobs.filter(j => !j.cached), s.start, Math.max(end, s.start + 1), n);
   const top = Math.max(1, ...values), at = (v, i) => `${(i / (n - 1) * 240).toFixed(1)},${(25 - v / top * 22).toFixed(1)}`;
   const line = Array.from(values, at).join(' ');
   return `<svg class="spark" viewBox="0 0 240 26" preserveAspectRatio="none" aria-hidden="true"><polygon points="0,26 ${line} 240,26"/><polyline points="${line}"/></svg>`;
@@ -82,7 +82,7 @@ function overview() {
   const recent = [...D.jobs.values()].filter(j => j.end != null && j.end > t - 60).length;
   const tiles = [
     tile('Lanes busy', `${running}<small>/${slots}</small>`, `${live.length} of ${s.agents.length} agents alive`, running ? 'live' : ''),
-    tile('Compiles done', last ? last.cluster : 0, last ? `on the cluster since ${clock(last.start)}` : 'none seen yet'),
+    tile('Compiles done', last ? last.cluster + last.cached : 0, !last ? 'none seen yet' : last.cached ? `${last.cached} of them from the cache` : `on the cluster since ${clock(last.start)}`),
     tile('Per minute', recent, 'finished in the last 60 s'),
     tile('Kept on this machine', D.compiles.length ? (last ? last.here : 0) : '<small class="missing">not known</small>', D.compiles.length ? 'in this build' : 'no report of nebula-rustc'),
     failedTile(),
@@ -117,7 +117,7 @@ function lanes() {
   const list = machines(), t = now(), from = (L.zoomEnd ?? t) - L.span;
   const inView = new Set();
   for (const j of D.jobs.values()) if ((j.end ?? t) >= from) inView.add(buildOf(j));
-  if (hereJobs().some(j => j.end >= from)) inView.add('Rust compiles');
+  if (hereJobs().some(j => j.end >= from) || cachedJobs().some(j => j.end >= from)) inView.add('Rust compiles');
   const legend = [...inView].map(b => `<button class="pick" data-pick="${esc(b)}" aria-pressed="${L.picked === b}" title="${L.picked === b ? 'Show every build alike' : 'Point this build out'}"><i class="sw" style="--c:${colorOf(b)}"></i>${esc(b)}</button>`).join('');
   let spread = '';
   if (L.picked) {
@@ -139,7 +139,7 @@ function lanes() {
     }
     return `<section class="machine" data-key="${esc(m.key)}"><div class="bar header head" data-panel="${esc(m.key)}"><span class="fold">${open ? '▾' : '▸'}</span><h2>${esc(m.name)}</h2><span class="sp"></span><span class="xs mono mut">${esc(note)}</span>${state}</div>${open ? `<canvas data-lanes="${esc(m.key)}"></canvas>` : ''}</section>`;
   }).join('');
-  const marks = '<span class="warn">Amber: failed or given up, then run again</span><span class="err">Red: failed</span>';
+  const marks = `${cachedJobs().length ? `<span><i class="sw" style="--c:${CACHE}"></i> From cache</span>` : ''}<span class="warn">Amber: failed or given up, then run again</span><span class="err">Red: failed</span>`;
   return `<div class="sticky"><div class="bar header"><span>Window</span>${SPANS.map(([l, v]) => `<button data-span="${v}" aria-pressed="${!L.zoomEnd && L.span === v}">${l}</button>`).join('')}<span class="divider"></span>${key}<span class="sp"></span>${L.zoomEnd ? `<span class="xs mut">Zoomed in, ending ${ago(Math.max(0, t - L.zoomEnd))}</span><button class="outline" data-span="${L.span}">Follow the builds</button>` : ''}</div>
     <div class="bar header xs mut">${legend}<span>Outlined: running</span><span>Grey: fetching inputs</span><span>Pale: short jobs together, click to zoom in</span>${marks}<span class="sp"></span><span>Ctrl + scroll or pinch zooms the time</span></div>${spread}
     <div class="strip" title=""><canvas data-strip></canvas></div></div>
@@ -215,6 +215,7 @@ function logRows() {
     else out.push({at: j.end, tone: 'ok', source: j.machine, text: `${unitOf(j.title)} compiled in ${dur(j.end - j.start)}`, build: j.build});
   }
   for (const t of D.troubles.values()) out.push({at: t.at, tone: t.fate === 'failed' ? 'err' : 'warn', word: t.fate === 'again' ? 'again' : null, source: t.runs.at(-1)?.machine ?? 'this machine', trouble: t.key, text: `${t.crate}: ${verdict(t)} ${gist(t)}`});
+  for (const j of cachedJobs()) out.push({at: j.end, tone: 'ok', source: 'cache', text: `${unitOf(j.title)} came from the cache`, build: j.build});
   for (const j of hereJobs()) if (!j.redo) out.push({at: j.end, tone: 'pc', source: 'this machine', text: `${unitOf(j.title)} in ${dur(j.end - j.start)}. ${reasonOf(j.code)}${j.code === 'probe' ? ', where failing is an answer' : `: ${j.kept}`}`});
   return out.sort((a, b) => b.at - a.at);
 }

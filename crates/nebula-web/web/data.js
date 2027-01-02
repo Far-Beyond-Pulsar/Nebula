@@ -5,7 +5,10 @@
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const SERIES = ['#3987e5', '#199e70', '#9085e9', '#d55181', '#c98500', '#2aa7b8'];
-const HEAT = ['#1f28de', '#67e8f0', '#70e650', '#f0e45a', '#e0392b'];
+// A busy core ends in orange, not in red: red is a failure on this page.
+const HEAT = ['#1f28de', '#67e8f0', '#70e650', '#f0e45a', '#f97316'];
+/** Compiles that came from the cluster's cache. */
+const CACHE = '#8b5cf6';
 /** A pause between compiles longer than this starts a new build. */
 const PAUSE = 60;
 /** The cluster's clock and the PC's may differ by this much. */
@@ -87,6 +90,24 @@ const hereJobs = once(() => {
     .map(j => { let i = ends.findIndex(e => e <= j.start); if (i < 0) i = ends.length; ends[i] = j.end; return {...j, index: i}; });
 });
 
+/** Compiles the cluster's cache answered, which no agent ran: laid out in lanes
+ * by overlap, at the times nebula-rustc reported, or else when first seen. */
+const cachedJobs = once(() => {
+  const told = new Map();
+  for (const c of D.compiles) {
+    if (c.place !== 'cluster' || c.machine || c.code) continue;
+    if (!told.has(c.crate)) told.set(c.crate, []);
+    told.get(c.crate).push(c);
+  }
+  const ends = [];
+  return [...D.builds.values()].filter(b => b.cached).map(b => {
+    const seen = b.seen_ns / 1e9, line = told.get(unitOf(b.label))?.find(c => Math.abs(c.end_ms / 1000 - seen) < 2 * SLACK);
+    const end = line ? line.end_ms / 1000 : seen, start = line ? line.start_ms / 1000 : seen - .5;
+    return {title: b.label, label: b.label, build: b.id, start, end, timed: !!line, cached: true, machine: 'From cache', fate: null, failed: false, key: `cache/${b.id}`};
+  }).sort((a, b) => a.start - b.start)
+    .map(j => { let i = ends.findIndex(e => e <= j.start); if (i < 0) i = ends.length; ends[i] = j.end; return {...j, index: i}; });
+});
+
 /** Where each agent's lanes begin in its panel, by agent. */
 const lanePlaces = once(() => {
   const m = new Map();
@@ -119,13 +140,14 @@ const byLane = once(() => {
 /** Runs of compiles with no long pause between them, oldest first. */
 const sessions = once(() => {
   const out = [];
-  for (const j of [...D.jobs.values(), ...hereJobs()].sort((a, b) => a.start - b.start)) {
+  for (const j of [...D.jobs.values(), ...hereJobs(), ...cachedJobs()].sort((a, b) => a.start - b.start)) {
     let s = out.at(-1);
-    if (!s || j.start > s.reach + PAUSE) out.push(s = {start: j.start, reach: j.start, end: j.start, jobs: [], cluster: 0, here: 0, running: []});
+    if (!s || j.start > s.reach + PAUSE) out.push(s = {start: j.start, reach: j.start, end: j.start, jobs: [], cluster: 0, here: 0, cached: 0, running: []});
     s.jobs.push(j);
     s.reach = Math.max(s.reach, j.end ?? D.now);
     s.end = Math.max(s.end, j.end ?? D.now);
     if (j.here) s.here++;
+    else if (j.cached) s.cached++;
     else if (j.end == null) s.running.push(j);
     else s.cluster++;
   }

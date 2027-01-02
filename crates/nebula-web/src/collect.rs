@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use nebula_client::Client;
-use nebula_proto::wire::{BuildSummary, ClusterStatus, CompileNote, LaneRun};
+use nebula_proto::wire::{BuildSummary, ClusterStatus, CompileNote, JobState, LaneRun};
 use nebula_proto::{BuildId, Event, EventKind, LaneKind, Outcome, SetInfo, Step};
 use serde::Serialize;
 
@@ -64,6 +64,8 @@ pub struct Build {
     pub done: u32,
     pub failed: u32,
     pub seen_ns: u64,
+    /// The cache answered it: no agent ran it.
+    pub cached: bool,
 }
 
 /// One job on one lane.
@@ -139,6 +141,11 @@ pub struct State {
     /// report and by the cluster is shown once.
     compile_keys: BTreeSet<(String, u64, u64)>,
     asks: VecDeque<Ask>,
+    /// The builds that had a run on a lane.
+    ran: BTreeSet<String>,
+    /// Finished compiles of which no run was seen, to ask whether the cache
+    /// answered them.
+    unsure: VecDeque<BuildId>,
 }
 
 impl State {
@@ -191,6 +198,8 @@ impl State {
         let known = self.builds.get(&id);
         let new = known.is_none();
         let seen_ns = known.map_or_else(now_ns, |b| b.seen_ns);
+        let cached = known.is_some_and(|b| b.cached);
+        let just_done = summary.done == summary.jobs && !known.is_some_and(|b| b.done == b.jobs);
         self.builds.insert(
             id.clone(),
             Build {
@@ -202,8 +211,12 @@ impl State {
                 done: summary.done,
                 failed: summary.failed,
                 seen_ns,
+                cached,
             },
         );
+        if just_done && summary.failed == 0 && summary.label.starts_with("rustc ") {
+            self.unsure.push_back(summary.build);
+        }
         if new {
             self.build_order.push_back(id);
             while self.build_order.len() > MAX_BUILDS {
@@ -226,14 +239,19 @@ impl State {
             run.start_ns,
         );
         let failed = run.succeeded == Some(false);
-        let known = self.jobs.get(&key);
-        if failed && !known.is_some_and(|j| j.failed) {
+        if failed && !self.jobs.get(&key).is_some_and(|j| j.failed) {
             self.asks.push_back(Ask {
                 key: key.clone(),
                 build: run.build,
                 tries: 0,
             });
         }
+        self.ran.insert(key.0.clone());
+        if let Some(build) = self.builds.get_mut(&key.0).filter(|b| b.cached) {
+            // Its run came after the build was taken to need none.
+            (build.cached, build.rev) = (false, rev);
+        }
+        let known = self.jobs.get(&key);
         let (why, lines, missing) = known
             .map(|j| (j.why.clone(), j.lines.clone(), j.missing))
             .unwrap_or_default();
@@ -242,6 +260,7 @@ impl State {
             while self.job_order.len() > MAX_JOBS {
                 if let Some(old) = self.job_order.pop_front() {
                     self.jobs.remove(&old);
+                    self.ran.remove(&old.0);
                 }
             }
         }
@@ -263,6 +282,27 @@ impl State {
             missing,
         };
         self.jobs.insert(key, job);
+    }
+
+    /// Finished compiles that no run was seen of, at most `at_most`.
+    fn unsure(&mut self, at_most: usize) -> Vec<BuildId> {
+        let mut out = Vec::new();
+        while out.len() < at_most {
+            let Some(build) = self.unsure.pop_front() else {
+                break;
+            };
+            if !self.ran.contains(&build.to_string()) {
+                out.push(build);
+            }
+        }
+        out
+    }
+
+    fn cached(&mut self, build: BuildId) {
+        let rev = self.next();
+        if let Some(build) = self.builds.get_mut(&build.to_string()) {
+            (build.cached, build.rev) = (true, rev);
+        }
     }
 
     fn told(&mut self, key: &RunKey, told: Told) {
@@ -456,6 +496,32 @@ fn ask(client: &Arc<Client>, state: &Shared) {
     }
 }
 
+/// A compile that finished with no run on a lane was answered by the cache, or
+/// its run is not in the history: ask which, while the cluster remembers it.
+fn ask_cached(client: &Arc<Client>, state: &Shared) {
+    let builds = lock(state).unsure(ASKED_AT_ONCE * 4);
+    for build in builds {
+        let (client, state) = (client.clone(), state.clone());
+        tokio::spawn(async move {
+            let Ok(status) = client.status(build).await else {
+                return;
+            };
+            let cached = |job: &JobState| {
+                matches!(
+                    job,
+                    JobState::Done {
+                        outcome: Outcome::Cached,
+                        ..
+                    }
+                )
+            };
+            if !status.jobs.is_empty() && status.jobs.iter().all(cached) {
+                lock(&state).cached(build);
+            }
+        });
+    }
+}
+
 /// Take the compiles `nebula-rustc` tells the cluster of. A cluster that does
 /// not know them closes the connection, so it is asked less and less.
 pub async fn notes(client: Arc<Client>, state: Shared) {
@@ -517,12 +583,14 @@ pub async fn collect(client: Arc<Client>, state: Shared) {
         }
         let stale_set = lock(&state).set.number != status.set;
         lock(&state).take(status);
+        let mut caught_up = false;
         for _ in 0..PAGES {
             let Ok((runs, next)) = client.history(after).await else {
                 break;
             };
             after = next;
             if runs.is_empty() {
+                caught_up = true;
                 break;
             }
             let mut state = lock(&state);
@@ -531,6 +599,10 @@ pub async fn collect(client: Arc<Client>, state: Shared) {
             }
         }
         ask(&client, &state);
+        // Only once every run the cluster told of is here.
+        if caught_up {
+            ask_cached(&client, &state);
+        }
         if stale_set {
             if let Ok(set) = client.plugins().await {
                 let mut state = lock(&state);
@@ -610,6 +682,38 @@ mod tests {
         let third = read(&events, 30);
         assert_eq!(third.why.as_deref(), Some("no such linker"));
         assert_eq!(third.lines, ["rustc exited with 1"]);
+    }
+
+    #[test]
+    fn only_a_compile_with_no_run_is_asked_about_the_cache() {
+        let summary = |done| BuildSummary {
+            build: BuildId::new(),
+            label: "rustc ui".into(),
+            set: 0,
+            jobs: 1,
+            done,
+            failed: 0,
+        };
+        let (ran, not) = (summary(0), summary(1));
+        let mut state = State::default();
+        state.build(&ran);
+        state.build(&not);
+        state.run(LaneRun {
+            machine: "a".into(),
+            lane: LaneKind::Cpu,
+            index: 0,
+            build: ran.build,
+            job: JobId(0),
+            label: ran.label.clone(),
+            title: ran.label.clone(),
+            start_ns: 1,
+            run_ns: None,
+            end_ns: Some(2),
+            succeeded: Some(true),
+        });
+        state.build(&BuildSummary { done: 1, ..ran });
+        assert_eq!(state.unsure(8), [not.build]);
+        assert_eq!(state.unsure(8), [], "asked once");
     }
 
     #[test]

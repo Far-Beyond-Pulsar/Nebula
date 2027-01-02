@@ -55,6 +55,12 @@ function machines() {
     here.forEach(j => lanes[j.index].push(j));
     out.push({key: 'here', name: 'This machine', note: 'compiles kept here, shown when they end', rows: lanes.map((jobs, i) => ({tag: String(i).padStart(2, '0'), title: 'Lanes here are laid out by overlap. Which core ran a compile is not reported.', place: 'This machine', jobs}))});
   }
+  const cached = cachedJobs();
+  if (cached.length) {
+    const n = cached.reduce((most, j) => Math.max(most, j.index + 1), 1), lanes = Array.from({length: n}, () => []);
+    cached.forEach(j => lanes[j.index].push(j));
+    out.push({key: 'cache', name: 'From cache', note: `${cached.length} compiles the cluster had done before`, rows: lanes.map((jobs, i) => ({tag: String(i).padStart(2, '0'), title: 'The cluster had done these compiles before, so no agent ran them. Lanes here are laid out by overlap.', place: 'From cache', jobs}))});
+  }
   for (const g of together(agents())) {
     const rows = [], gpus = sum(g.agents, a => a.gpus.length);
     for (const gpu of [false, true]) {
@@ -161,7 +167,7 @@ function drawBar(ctx, b, y, at, edge, far, t, flash, hovered) {
   // The bar as far as it is on screen; the times within it keep their places.
   const x = Math.max(edge - 4, at(b.start)), w = Math.min(far + 4, at(b.end)) - x;
   const j = b.named, shared = b.jobs.length > 1, running = j.end == null && !shared;
-  const colorFor = q => q.fate === 'failed' ? '#ef4444' : q.fate ? '#eab308' : colorOf(buildOf(q));
+  const colorFor = q => q.fate === 'failed' ? '#ef4444' : q.fate ? '#eab308' : q.cached ? CACHE : colorOf(buildOf(q));
   const solid = colorFor(j), fill = shared ? mix('#0a0a0a', solid, .46) : solid, h = ROW - 4;
   ctx.globalAlpha = L.picked && b.jobs.every(q => buildOf(q) !== L.picked) ? .15 : 1;
   const apart = w > 4 ? 1 : 0, wide = Math.max(1.5, w - apart);
@@ -305,7 +311,7 @@ function tipOf(hit, at) {
     const count = list => { let n = 0; for (const j of list) if (j.start <= when && (j.end ?? t) > when) n++; return n; };
     return [`${clock(when)} · ${ago(t - when)}`, `${count(D.jobs.values())} lanes busy on the cluster`, `${count(hereJobs())} compiles on this machine`, 'Click to zoom in.'];
   }
-  const b = hit.bar, took = j => dur((j.end ?? t) - j.start);
+  const b = hit.bar, took = j => j.cached && !j.timed ? 'from cache' : dur((j.end ?? t) - j.start);
   const marked = j => ({failed: ' · failed', redone: ' · failed, then compiled here', again: ' · given up, run again'})[j.fate] ?? '';
   if (b.jobs.length === 1) {
     const j = b.jobs[0], lines = [j.title];
@@ -313,7 +319,8 @@ function tipOf(hit, at) {
     lines.push(hit.place);
     let said = took(j) + (j.end == null ? ' so far' : '');
     if (j.run != null && j.run - j.start > .1) said += `, ${dur(j.run - j.start)} of it fetching inputs`;
-    lines.push(said, `Started ${clock(j.start)}`);
+    if (j.cached) lines.push('No agent ran it: the cluster had done this compile before.', j.timed ? `${said}, started ${clock(j.start)}` : `Answered at ${clock(j.end)}`);
+    else lines.push(said, `Started ${clock(j.start)}`);
     if (j.here && !j.redo) lines.push(`Kept on this machine: ${j.kept}`);
     const trouble = D.troubles.get(j.trouble);
     if (trouble) lines.push({tone: trouble.fate === 'failed' ? 'err' : 'warn', why: verdict(trouble)}, {why: clip(trouble.line?.why && !j.why ? readable(trouble.line.why) : reasonFor(j), 700)}, 'Click for everything about it.');
