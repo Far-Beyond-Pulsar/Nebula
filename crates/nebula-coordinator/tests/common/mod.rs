@@ -209,7 +209,7 @@ async fn run_agent(
         gpus: Vec::new(),
         memory_bytes: 1 << 33,
         toolchains: Vec::new(),
-        host_version: None,
+        host_version: Some("h".into()),
         ready_set: seen.ready_set,
         refused: Vec::new(),
         builtin: vec![builtin()],
