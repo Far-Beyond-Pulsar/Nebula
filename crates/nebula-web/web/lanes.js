@@ -2,6 +2,8 @@
 // The build lanes, drawn on canvases every frame so that time moves smoothly.
 
 const ROW = 28, GUTTER = 72, AXIS = 22, STRIP = 64, NAMED_PX = 56, JOIN_PX = 24, NAME_PX = 32;
+/** The shortest and the longest time the lanes can be zoomed to, in seconds. */
+const NARROWEST = 5, WIDEST = 6 * 3600;
 const MONO = "'JetBrains Mono', ui-monospace, Consolas, monospace";
 const STILL = matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -15,6 +17,20 @@ const L = {
 function choose(span, zoomEnd = null) {
   L.from = L.shown; L.since = performance.now();
   L.span = span; L.zoomEnd = zoomEnd;
+}
+/** Where the plot of a lane or strip canvas begins and how wide it is. */
+const plotWidth = full => Math.max(50, full - GUTTER - 8);
+/** Zoom the time in view by `factor`, holding the moment under `clientX` on
+ * `canvas` where it is. Pointed past the plot, its nearer end is held. */
+function zoomAt(factor, canvas, clientX) {
+  const box = canvas?.getBoundingClientRect(), t = now();
+  const at = box ? Math.min(1, Math.max(0, (clientX - box.left - GUTTER) / plotWidth(box.width))) : 1;
+  const span = Math.min(WIDEST, Math.max(NARROWEST, L.span * factor));
+  const held = (L.zoomEnd ?? t) - L.span * (1 - at);
+  const end = held + span * (1 - at);
+  // Up against the present, it keeps following the builds.
+  L.span = span; L.zoomEnd = end >= t - span * .02 ? null : end;
+  L.from = null;
 }
 /** The time shown now: its end, and how long it is. */
 function windowNow() {
@@ -190,7 +206,7 @@ function drawBar(ctx, b, y, at, edge, far, t, flash, hovered) {
 
 function drawLanes(canvas, machine, w) {
   const rows = machine.rows, height = rows.length * ROW + AXIS, {ctx, width: full} = prepare(canvas, height);
-  const x = GUTTER, width = Math.max(50, full - GUTTER - 8), t = now(), hits = [];
+  const x = GUTTER, width = plotWidth(full), t = now(), hits = [];
   // Only the rows on screen are drawn.
   const box = canvas.getBoundingClientRect(), view = $('#view').getBoundingClientRect();
   const first = Math.max(0, Math.floor((view.top - box.top) / ROW)), last = Math.min(rows.length, Math.ceil((view.bottom - box.top) / ROW));
@@ -238,7 +254,7 @@ function drawLanes(canvas, machine, w) {
 
 /** How many lanes were busy, over the same time as the lanes below. */
 function drawStrip(canvas, w) {
-  const {ctx, width: full} = prepare(canvas, STRIP), x = GUTTER, width = Math.max(50, full - GUTTER - 8);
+  const {ctx, width: full} = prepare(canvas, STRIP), x = GUTTER, width = plotWidth(full);
   ctx.clearRect(0, 0, full, STRIP);
   const capacity = Math.max(1, sum(agents().filter(a => a.alive), lanesOf));
   const n = Math.max(20, Math.floor(width / 3)), step = w.span / n;

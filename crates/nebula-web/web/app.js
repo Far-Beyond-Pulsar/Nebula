@@ -141,7 +141,7 @@ function lanes() {
   }).join('');
   const marks = '<span class="warn">Amber: failed or given up, then run again</span><span class="err">Red: failed</span>';
   return `<div class="sticky"><div class="bar header"><span>Window</span>${SPANS.map(([l, v]) => `<button data-span="${v}" aria-pressed="${!L.zoomEnd && L.span === v}">${l}</button>`).join('')}<span class="divider"></span>${key}<span class="sp"></span>${L.zoomEnd ? `<span class="xs mut">Zoomed in, ending ${ago(Math.max(0, t - L.zoomEnd))}</span><button class="outline" data-span="${L.span}">Follow the builds</button>` : ''}</div>
-    <div class="bar header xs mut">${legend}<span>Outlined: running</span><span>Grey: fetching inputs</span><span>Pale: short jobs together, click to zoom in</span>${marks}</div>${spread}
+    <div class="bar header xs mut">${legend}<span>Outlined: running</span><span>Grey: fetching inputs</span><span>Pale: short jobs together, click to zoom in</span>${marks}<span class="sp"></span><span>Ctrl + scroll or pinch zooms the time</span></div>${spread}
     <div class="strip" title=""><canvas data-strip></canvas></div></div>
     ${panels || empty('No agents', "Start an agent and give it the coordinators' addresses.")}`;
 }
@@ -375,6 +375,16 @@ addEventListener('click', e => {
   render();
 });
 addEventListener('input', e => { if (e.target.id === 'filter') { filter = e.target.value; render(); } });
+// Ctrl and the wheel, which is also how a browser tells of a pinch on a
+// trackpad, zoom the time of the lanes and not the page.
+addEventListener('wheel', e => {
+  if (!e.ctrlKey || tab !== 'lanes') return;
+  e.preventDefault();
+  const delta = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 800 : 1);
+  // A pinch comes in small steps, a wheel in large ones.
+  zoomAt(Math.exp(delta * (Math.abs(delta) < 50 ? .01 : .0025)), e.target.closest('canvas') ?? $('canvas[data-strip]'), e.clientX);
+  render();
+}, {passive: false});
 addEventListener('pointerdown', () => down = true);
 addEventListener('pointerup', () => setTimeout(() => down = false));
 addEventListener('pointercancel', () => down = false);
