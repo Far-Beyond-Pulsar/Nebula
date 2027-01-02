@@ -68,16 +68,14 @@ async fn upload_missing(
     blobs: impl Iterator<Item = (BlobId, PathBuf)>,
 ) -> Result<(), Error> {
     let blobs: Vec<_> = blobs.collect();
-    let held: std::collections::HashSet<BlobId> = client
-        .locate(blobs.iter().map(|(blob, _)| *blob).collect())
+    let missing: std::collections::HashSet<BlobId> = client
+        .missing(blobs.iter().map(|(blob, _)| *blob).collect())
         .await?
         .into_iter()
-        .filter(|location| !location.holders.is_empty())
-        .map(|location| location.blob)
         .collect();
     let mut uploads = JoinSet::new();
     for (blob, path) in blobs {
-        if held.contains(&blob) {
+        if !missing.contains(&blob) {
             continue;
         }
         if uploads.len() >= UPLOADS {
@@ -87,7 +85,7 @@ async fn upload_missing(
         }
         let client = client.clone();
         uploads.spawn(async move {
-            let sent = client.upload_file(&path).await?;
+            let sent = client.upload_missing_file(&path).await?;
             if sent != blob {
                 return Err::<(), Error>(format!("{} changed", path.display()).into());
             }

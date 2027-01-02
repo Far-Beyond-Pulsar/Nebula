@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 
 use crate::lock;
 
+/// How long a blob is kept after it was last asked for, when over the limit.
+pub(crate) const KEEP: Duration = Duration::from_secs(15 * 60);
+
 /// The most uploads that can be under way at once.
 const MAX_UPLOADS: usize = 64;
 /// An upload that gets no chunk for this long is given up.
@@ -27,6 +30,10 @@ pub(crate) struct Store {
     dir: PathBuf,
     tmp: PathBuf,
     limit: u64,
+    /// A blob asked for this recently stays, whatever the limit (up to twice
+    /// of it): a build that is queued or running may be about to read it, and
+    /// the agent cannot know which files those are.
+    keep: Duration,
     next_tmp: AtomicU64,
     inner: Mutex<Inner>,
 }
@@ -45,6 +52,8 @@ struct Inner {
 struct Entry {
     size: u64,
     used: u64,
+    /// When it was last asked for; `None` for one found at start and not since.
+    at: Option<Instant>,
     /// False for a file found at start, until it has been hashed.
     verified: bool,
 }
@@ -110,7 +119,12 @@ pub(crate) fn hash_file(path: &Path) -> io::Result<(BlobId, u64)> {
 }
 
 impl Store {
-    pub fn open(data_dir: &Path, limit: u64) -> io::Result<Self> {
+    #[cfg(test)]
+    fn open(data_dir: &Path, limit: u64) -> io::Result<Self> {
+        Self::open_keeping(data_dir, limit, KEEP)
+    }
+
+    pub fn open_keeping(data_dir: &Path, limit: u64, keep: Duration) -> io::Result<Self> {
         let dir = data_dir.join("blobs");
         let tmp = data_dir.join("tmp");
         crate::remove_dir(&tmp)?;
@@ -137,6 +151,7 @@ impl Store {
                 Entry {
                     size,
                     used,
+                    at: None,
                     verified: false,
                 },
             );
@@ -145,6 +160,7 @@ impl Store {
             dir,
             tmp,
             limit,
+            keep,
             next_tmp: AtomicU64::new(0),
             inner: Mutex::new(inner),
         };
@@ -174,8 +190,17 @@ impl Store {
         }
     }
 
+    /// Whether the blob is here. Asking counts as wanting it.
     pub fn has(&self, blob: BlobId) -> bool {
-        lock(&self.inner).entries.contains_key(&blob)
+        let mut inner = lock(&self.inner);
+        inner.tick += 1;
+        let tick = inner.tick;
+        let Some(entry) = inner.entries.get_mut(&blob) else {
+            return false;
+        };
+        entry.used = tick;
+        entry.at = Some(Instant::now());
+        true
     }
 
     /// The file of a blob, if it is here and its bytes are right.
@@ -187,6 +212,7 @@ impl Store {
             let tick = inner.tick;
             let entry = inner.entries.get_mut(&blob)?;
             entry.used = tick;
+            entry.at = Some(Instant::now());
             entry.verified
         };
         if !verified {
@@ -225,6 +251,7 @@ impl Store {
         let entry = Entry {
             size,
             used: inner.tick,
+            at: Some(Instant::now()),
             verified: true,
         };
         if let Some(old) = inner.entries.insert(blob, entry) {
@@ -261,6 +288,15 @@ impl Store {
             if inner.total <= self.limit {
                 break;
             }
+            let recent = inner
+                .entries
+                .get(&blob)
+                .and_then(|entry| entry.at)
+                .is_some_and(|at| at.elapsed() < self.keep);
+            // Those that follow were asked for later still.
+            if recent && inner.total <= self.limit.saturating_mul(2) {
+                break;
+            }
             self.remove(inner, blob);
         }
     }
@@ -294,6 +330,12 @@ impl Store {
         let upload = {
             let mut inner = lock(&self.inner);
             if inner.entries.contains_key(&blob) {
+                inner.tick += 1;
+                let tick = inner.tick;
+                if let Some(entry) = inner.entries.get_mut(&blob) {
+                    entry.used = tick;
+                    entry.at = Some(Instant::now());
+                }
                 // Somebody thinks this agent lacks it: say again that it has it.
                 inner.changes.added.insert(blob);
                 return Ok(());
@@ -390,7 +432,8 @@ mod tests {
     fn store(name: &str, limit: u64) -> (Arc<Store>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("nebula-store-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        (Arc::new(Store::open(&dir, limit).unwrap()), dir)
+        let store = Store::open_keeping(&dir, limit, Duration::ZERO).unwrap();
+        (Arc::new(store), dir)
     }
 
     fn put(store: &Store, bytes: &[u8]) -> BlobId {
@@ -413,6 +456,18 @@ mod tests {
         store.get(a);
         let d = put(&store, &[4; 10]);
         assert!(store.has(a) && store.has(d) && !store.has(c));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_was_just_asked_for_stays_until_twice_the_limit() {
+        let dir = std::env::temp_dir().join(format!("nebula-store-keep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Arc::new(Store::open_keeping(&dir, 25, KEEP).unwrap());
+        let first: Vec<_> = (1..=5).map(|n| put(&store, &[n; 10])).collect();
+        assert!(first.iter().all(|&blob| store.has(blob)));
+        let sixth = put(&store, &[6; 10]);
+        assert!(!store.has(first[0]) && store.has(first[1]) && store.has(sixth));
         fs::remove_dir_all(dir).unwrap();
     }
 
