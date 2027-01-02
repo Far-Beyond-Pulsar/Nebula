@@ -16,6 +16,7 @@ pub mod cluster;
 pub mod config;
 pub mod decide;
 pub mod gather;
+mod inputs;
 mod log;
 pub mod manifest;
 pub mod proxy;

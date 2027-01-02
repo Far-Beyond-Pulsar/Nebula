@@ -501,7 +501,16 @@ pub fn run(config: &Config, call: &Call) -> i32 {
         Ok(done) => match write_outputs(&done.manifest, &done.answer) {
             Ok(()) => {
                 log::line(log, &format!("{name}: compiled on the cluster"));
-                report::cluster(config, &name, started, done.machine.as_deref());
+                // Cargo's own name for this build of the crate among its others.
+                let unit = call
+                    .args
+                    .iter()
+                    .filter_map(|a| a.to_str())
+                    .find_map(|a| a.split("metadata=").nth(1))
+                    .unwrap_or("");
+                let unit = format!("{name}-{unit}");
+                let machine = done.machine.as_deref();
+                report::cluster(config, &name, started, machine, &unit, &done.manifest);
                 // The outputs are in place before cargo reads that they are.
                 let _ = io::stdout().write_all(&done.answer.stdout);
                 let _ = io::stderr().write_all(&done.answer.stderr);
